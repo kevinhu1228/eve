@@ -102,7 +102,7 @@ export const readFile: ToolDefinition<ReadFileToolInput, ReadFileToolOutput> = f
   defineTool({
     label: { start: (input) => toolLabel("Read", input.filePath) },
     description: [
-      "Read the contents of a file. Supports text files, images (PNG, JPEG, GIF, WebP), and PDFs, including `Attached file <path>` references. Images and PDFs are sent as attachments.",
+      "Read the contents of a file, including `Attached file <path>` references. PNG, JPEG, GIF, and WebP images up to 3 MiB and 3000 pixels per side, and PDFs up to 20 MiB, are sent as attachments.",
       "Text is returned with a `<line>: ` prefix on each line; the prefix is not part of the file. Output stops at `limit` lines or 50 KB, whichever is hit first. Use `offset` and `limit` for large files, in large windows rather than tiny slices. When you need the full file, continue with `offset` until complete.",
     ].join("\n"),
     async execute(input, ctx) {
