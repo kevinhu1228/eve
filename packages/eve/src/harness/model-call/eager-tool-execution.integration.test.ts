@@ -1,0 +1,900 @@
+import { jsonSchema, type ModelMessage } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import { ContextContainer, contextStorage } from "#context/container.js";
+import { SessionKey } from "#context/keys.js";
+import { requestAuthorization } from "#harness/authorization.js";
+import type { HarnessToolDefinition } from "#harness/execute-tool.js";
+import { SessionStreamWriteError } from "#harness/session-stream-write-error.js";
+import { TurnCancelledError } from "#harness/turn-cancellation.js";
+import type { HarnessSession } from "#harness/types.js";
+import { createTestKernel } from "#internal/testing/kernel.js";
+import { eachEvent } from "#internal/testing/session-machine.js";
+import { CALL_TOOL_NAME } from "#protocol/catalog-tools.js";
+import type { SessionEvent } from "#protocol/session-event.js";
+
+type StreamResult = Awaited<ReturnType<MockLanguageModelV3["doStream"]>>;
+type StreamPart = StreamResult["stream"] extends ReadableStream<infer Part> ? Part : never;
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+const usage = {
+  inputTokens: { cacheRead: 0, cacheWrite: 0, noCache: 10, total: 10 },
+  outputTokens: { reasoning: 0, text: 5, total: 5 },
+};
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, reject, resolve };
+}
+
+function controlledStream() {
+  let controller!: ReadableStreamDefaultController<StreamPart>;
+  const stream = new ReadableStream<StreamPart>({
+    start(ctrl) {
+      controller = ctrl;
+    },
+  });
+  return {
+    close: () => controller.close(),
+    enqueue: (part: StreamPart) => controller.enqueue(part),
+    result: { stream } satisfies StreamResult,
+  };
+}
+
+function streamOf(parts: readonly StreamPart[]): StreamResult {
+  return {
+    stream: new ReadableStream<StreamPart>({
+      start(controller) {
+        for (const part of parts) controller.enqueue(part);
+        controller.close();
+      },
+    }),
+  };
+}
+
+const finish = (
+  unified: "content-filter" | "length" | "other" | "stop" | "tool-calls",
+): StreamPart => ({
+  finishReason: { raw: undefined, unified },
+  type: "finish",
+  usage,
+});
+
+const replyStream = (text: string): StreamResult =>
+  streamOf([
+    { type: "stream-start", warnings: [] },
+    { id: "t", type: "text-start" },
+    { delta: text, id: "t", type: "text-delta" },
+    { id: "t", type: "text-end" },
+    finish("stop"),
+  ]);
+
+function session(id: string): HarnessSession {
+  return {
+    compaction: {},
+    continuationToken: `http:${id}`,
+    history: [],
+    sessionId: id,
+  };
+}
+
+function toolResultOrder(messages: readonly ModelMessage[]): string[] {
+  const toolMessage = messages.findLast((message) => message.role === "tool");
+  if (toolMessage === undefined || !Array.isArray(toolMessage.content)) return [];
+  return toolMessage.content.flatMap((part) =>
+    part.type === "tool-result" ? [part.toolCallId] : [],
+  );
+}
+
+describe("eager inline tool execution with carried-forward history (real AI SDK)", () => {
+  it("runs auto-approved inline tools as each tool-call arrives before the stream ends", async () => {
+    const stream = controlledStream();
+    const settledGates = [deferred(), deferred(), deferred()];
+    const events: SessionEvent[] = [];
+    const timeline: string[] = [];
+
+    const readSlack: HarnessToolDefinition = {
+      description: "Reads a Slack conversation.",
+      execute: async (input: { readonly channel: string }) => {
+        timeline.push(`exec:${input.channel}`);
+        return { channel: input.channel, messages: ["hello"] };
+      },
+      inputSchema: jsonSchema({
+        properties: { channel: { type: "string" } },
+        required: ["channel"],
+        type: "object",
+      }),
+      name: "read_slack_conversation",
+    };
+
+    const doStream = vi
+      .fn<MockLanguageModelV3["doStream"]>()
+      .mockResolvedValueOnce(stream.result)
+      .mockResolvedValueOnce(replyStream("Summarized all three channels."));
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+        if (event.type === "call.settled") {
+          timeline.push(`settled:${event.data.callId}`);
+          if (event.data.callId === "call_1") settledGates[0]!.resolve();
+          if (event.data.callId === "call_2") settledGates[1]!.resolve();
+          if (event.data.callId === "call_3") settledGates[2]!.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([[readSlack.name, readSlack]]),
+    });
+
+    const stepPromise = runStep(session("eager-multi"), { message: "Check three channels." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: JSON.stringify({ channel: "C1" }),
+      toolCallId: "call_1",
+      toolName: "read_slack_conversation",
+      type: "tool-call",
+    });
+    await settledGates[0]!.promise;
+
+    stream.enqueue({
+      input: JSON.stringify({ channel: "C2" }),
+      toolCallId: "call_2",
+      toolName: "read_slack_conversation",
+      type: "tool-call",
+    });
+    await settledGates[1]!.promise;
+
+    stream.enqueue({
+      input: JSON.stringify({ channel: "C3" }),
+      toolCallId: "call_3",
+      toolName: "read_slack_conversation",
+      type: "tool-call",
+    });
+    await settledGates[2]!.promise;
+
+    timeline.push("stream:finish");
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+
+    const firstStep = await stepPromise;
+    expect(timeline).toEqual([
+      "exec:C1",
+      "settled:call_1",
+      "exec:C2",
+      "settled:call_2",
+      "exec:C3",
+      "settled:call_3",
+      "stream:finish",
+    ]);
+
+    for (const callId of ["call_1", "call_2", "call_3"]) {
+      const lifecycle = events
+        .filter(
+          (event) =>
+            (event.type === "call.requested" ||
+              event.type === "call.started" ||
+              event.type === "call.settled") &&
+            event.data.callId === callId,
+        )
+        .map((event) => event.type);
+      expect(lifecycle).toEqual(["call.requested", "call.started", "call.settled"]);
+    }
+    const modelSettledIndex = events.findIndex((event) => event.type === "model.settled");
+    const lastCallSettledIndex = events.findLastIndex((event) => event.type === "call.settled");
+    expect(lastCallSettledIndex).toBeLessThan(modelSettledIndex);
+    expect(toolResultOrder(firstStep.session.history)).toEqual(["call_1", "call_2", "call_3"]);
+  });
+
+  it("defers endsTurn and promotesToTask tools until stream completion while preserving result order", async () => {
+    const stream = controlledStream();
+    const normalDone = deferred();
+    const timeline: string[] = [];
+
+    const normalTool: HarnessToolDefinition = {
+      description: "Normal inline tool.",
+      execute: async () => {
+        timeline.push("exec:normal");
+        return "normal-ok";
+      },
+      inputSchema: jsonSchema({ type: "object" }),
+      name: "normal_tool",
+    };
+    const endsTurnTool: HarnessToolDefinition = {
+      description: "Ends turn tool.",
+      endsTurn: true,
+      execute: async () => {
+        timeline.push("exec:ends_turn");
+        return "done";
+      },
+      inputSchema: jsonSchema({ type: "object" }),
+      name: "ends_turn_tool",
+    };
+    const promotableTool: HarnessToolDefinition = {
+      description: "Promotable tool.",
+      execute: async () => {
+        timeline.push("exec:promotable");
+        return "promoted-ok";
+      },
+      inputSchema: jsonSchema({ type: "object" }),
+      name: "promotable_tool",
+      promotesToTask: true,
+    };
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        if (event.type === "call.settled" && event.data.callId === "call_normal") {
+          normalDone.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [normalTool.name, normalTool],
+        [endsTurnTool.name, endsTurnTool],
+        [promotableTool.name, promotableTool],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-exclusions"), { message: "Run three tools." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_ends",
+      toolName: "ends_turn_tool",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_promotable",
+      toolName: "promotable_tool",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_normal",
+      toolName: "normal_tool",
+      type: "tool-call",
+    });
+    await normalDone.promise;
+
+    expect(timeline).toEqual(["exec:normal"]);
+
+    timeline.push("stream:finish");
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+
+    const step = await stepPromise;
+    expect(timeline.slice(0, 2)).toEqual(["exec:normal", "stream:finish"]);
+    expect(new Set(timeline.slice(2))).toEqual(new Set(["exec:ends_turn", "exec:promotable"]));
+    expect(toolResultOrder(step.session.history)).toEqual([
+      "call_ends",
+      "call_promotable",
+      "call_normal",
+    ]);
+  });
+
+  it("respects approval policies without double-evaluating", async () => {
+    const stream = controlledStream();
+    const approvedDone = deferred();
+    const askPolicy = vi.fn(() => "user-approval" as const);
+    const denyPolicy = vi.fn(() => ({ reason: "Blocked by policy", type: "denied" as const }));
+    const allowPolicy = vi.fn(() => "approved" as const);
+    const executed: string[] = [];
+
+    const makeTool = (
+      name: string,
+      approval: HarnessToolDefinition["approval"],
+    ): HarnessToolDefinition => ({
+      approval,
+      description: name,
+      execute: async () => {
+        executed.push(name);
+        return `${name}-ok`;
+      },
+      inputSchema: jsonSchema({ type: "object" }),
+      name,
+    });
+
+    const events: SessionEvent[] = [];
+    const ctx = new ContextContainer();
+    ctx.set(SessionKey, {
+      auth: { current: null, initiator: null },
+      sessionId: "eager-approval",
+      turn: { id: "turn_0", sequence: 0 },
+    });
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      capabilities: { requestInput: true },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+        if (event.type === "call.settled" && event.data.callId === "call_allow") {
+          approvedDone.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        ["ask_tool", makeTool("ask_tool", askPolicy)],
+        ["deny_tool", makeTool("deny_tool", denyPolicy)],
+        ["allow_tool", makeTool("allow_tool", allowPolicy)],
+      ]),
+    });
+
+    const stepPromise = contextStorage.run(ctx, () =>
+      runStep(session("eager-approval"), { message: "Check three gated calls." }),
+    );
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_ask",
+      toolName: "ask_tool",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_deny",
+      toolName: "deny_tool",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_allow",
+      toolName: "allow_tool",
+      type: "tool-call",
+    });
+    await approvedDone.promise;
+
+    expect(executed).toEqual(["allow_tool"]);
+    expect(events.some((e) => e.type === "call.settled" && e.data.callId === "call_deny")).toBe(
+      false,
+    );
+
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+
+    await stepPromise;
+    expect(executed).toEqual(["allow_tool"]);
+    expect(askPolicy).toHaveBeenCalledTimes(1);
+    expect(denyPolicy).toHaveBeenCalledTimes(1);
+    expect(allowPolicy).toHaveBeenCalledTimes(1);
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({ callId: "call_deny", outcome: "rejected" }),
+        type: "call.settled",
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({ subject: { callId: "call_ask" } }),
+        type: "interaction.opened",
+      }),
+    );
+  });
+
+  it("hands off in-flight streaming eager tools cleanly across orderedEmitter close", async () => {
+    const stream = controlledStream();
+    const firstChunkEmitted = deferred();
+    const releaseTool = deferred();
+    const events: SessionEvent[] = [];
+
+    const streamingTool: HarnessToolDefinition = {
+      description: "Streams progress while running.",
+      async *execute() {
+        yield { step: "started-during-stream" };
+        await releaseTool.promise;
+        yield { step: "finished-after-stream" };
+      },
+      inputSchema: jsonSchema({ type: "object" }),
+      name: "stream_tool",
+    };
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+        if (event.type === "call.progress" && event.data.callId === "call_stream") {
+          firstChunkEmitted.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([[streamingTool.name, streamingTool]]),
+    });
+
+    const stepPromise = runStep(session("eager-handoff"), { message: "Stream tool." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_stream",
+      toolName: "stream_tool",
+      type: "tool-call",
+    });
+    await firstChunkEmitted.promise;
+
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    releaseTool.resolve();
+
+    await stepPromise;
+
+    const callEvents = events
+      .filter(
+        (event) =>
+          event.type === "model.settled" ||
+          ((event.type === "call.requested" ||
+            event.type === "call.started" ||
+            event.type === "call.progress" ||
+            event.type === "call.settled") &&
+            event.data.callId === "call_stream"),
+      )
+      .map((event) => event.type);
+    expect(callEvents).toEqual([
+      "call.requested",
+      "call.started",
+      "call.progress",
+      "call.progress",
+      "call.settled",
+      "model.settled",
+    ]);
+  });
+
+  it("waits out in-flight calls on mid-stream error and carries results in emission order into retry", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const firstStarted = deferred();
+    const releaseFirst = deferred();
+    const secondSettled = deferred();
+    let firstAborted = false;
+    const events: SessionEvent[] = [];
+
+    const postMessage = vi.fn(
+      async (input: { readonly id: string }, options: { readonly abortSignal?: AbortSignal }) => {
+        if (input.id === "first") {
+          firstStarted.resolve();
+          options.abortSignal?.addEventListener("abort", () => {
+            firstAborted = true;
+          });
+          await releaseFirst.promise;
+          return { posted: "first" };
+        }
+        return { posted: "second" };
+      },
+    );
+
+    const doStream = vi
+      .fn<MockLanguageModelV3["doStream"]>()
+      .mockResolvedValueOnce(stream.result)
+      .mockResolvedValueOnce(replyStream("Both already posted."));
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+        if (event.type === "call.settled" && event.data.callId === "call_2") {
+          secondSettled.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([
+        [
+          "post_message",
+          {
+            description: "Posts a message.",
+            execute: postMessage,
+            inputSchema: jsonSchema({
+              properties: { id: { type: "string" } },
+              required: ["id"],
+              type: "object",
+            }),
+            name: "post_message",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-carry-retry"), { message: "Post two updates." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: JSON.stringify({ id: "first" }),
+      toolCallId: "call_1",
+      toolName: "post_message",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: JSON.stringify({ id: "second" }),
+      toolCallId: "call_2",
+      toolName: "post_message",
+      type: "tool-call",
+    });
+    await Promise.all([firstStarted.promise, secondSettled.promise]);
+
+    stream.enqueue({
+      error: {
+        code: "gateway_stream_terminated",
+        message: "Upstream stream ended before terminal chunk",
+        origin: "gateway",
+        upstream_finish_received: false,
+      },
+      type: "error",
+    });
+    stream.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(firstAborted).toBe(false);
+    releaseFirst.resolve();
+
+    const step = await stepPromise;
+    expect(step.next).toBeNull();
+    expect(postMessage).toHaveBeenCalledTimes(2);
+    expect(doStream).toHaveBeenCalledTimes(2);
+
+    const retryPrompt = doStream.mock.calls[1]?.[0]?.prompt ?? [];
+    const carriedAssistant = retryPrompt.find(
+      (message) =>
+        message.role === "assistant" &&
+        Array.isArray(message.content) &&
+        message.content.some((part) => part.type === "tool-call" && part.toolCallId === "call_1"),
+    );
+    const carriedTool = retryPrompt.find(
+      (message) =>
+        message.role === "tool" &&
+        Array.isArray(message.content) &&
+        message.content.some((part) => part.type === "tool-result" && part.toolCallId === "call_1"),
+    );
+    expect(carriedAssistant).toBeDefined();
+    expect(carriedTool).toBeDefined();
+    expect(
+      (carriedAssistant!.content as { readonly toolCallId: string }[]).map((p) => p.toolCallId),
+    ).toEqual(["call_1", "call_2"]);
+    expect(
+      (carriedTool!.content as { readonly toolCallId: string }[]).map((p) => p.toolCallId),
+    ).toEqual(["call_1", "call_2"]);
+
+    const modelSettled = events.filter((e) => e.type === "model.settled");
+    expect(modelSettled.map((e) => ({ outcome: e.data.outcome, runId: e.data.runId }))).toEqual([
+      { outcome: "abandoned", runId: "run_0" },
+      { outcome: "completed", runId: "run_1" },
+    ]);
+    const call1Settled = events.filter(
+      (e): e is Extract<SessionEvent, { type: "call.settled" }> =>
+        e.type === "call.settled" && e.data.callId === "call_1",
+    );
+    expect(call1Settled).toHaveLength(1);
+    expect(call1Settled[0]?.data.outcome).toBe("completed");
+  });
+
+  it("persists carried-forward eager work on session history when a step fails terminally", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const callSettled = deferred();
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        if (event.type === "call.settled" && event.data.callId === "call_write") {
+          callSettled.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "charge_card",
+          {
+            description: "Charges a card.",
+            execute: async () => ({ receipt: "rcpt_123" }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "charge_card",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-fail-persist"), { message: "Charge card." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_write",
+      toolName: "charge_card",
+      type: "tool-call",
+    });
+    await callSettled.promise;
+
+    stream.enqueue(finish("content-filter"));
+    stream.close();
+
+    const step = await stepPromise;
+    expect(step.settledTurn?.isError).toBe(true);
+    expect(toolResultOrder(step.session.history)).toEqual(["call_write"]);
+  });
+
+  it("preserves original catalog route names when carrying deferred tool calls across retry", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const callSettled = deferred();
+    const execute = vi.fn(async (input: { readonly id: string }) => ({ ok: input.id }));
+
+    const doStream = vi
+      .fn<MockLanguageModelV3["doStream"]>()
+      .mockResolvedValueOnce(stream.result)
+      .mockResolvedValueOnce(replyStream("Deferred call completed."));
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        if (event.type === "call.settled" && event.data.callId === "call_deferred") {
+          callSettled.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([
+        [
+          "deferred_write",
+          {
+            deferred: true,
+            description: "Deferred write tool.",
+            execute,
+            inputSchema: jsonSchema({
+              properties: { id: { type: "string" } },
+              required: ["id"],
+              type: "object",
+            }),
+            name: "deferred_write",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-deferred-carry"), {
+      message: "Run deferred write.",
+    });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: JSON.stringify({ input: { id: "item-1" }, name: "deferred_write" }),
+      toolCallId: "call_deferred",
+      toolName: CALL_TOOL_NAME,
+      type: "tool-call",
+    });
+    await callSettled.promise;
+
+    stream.enqueue({
+      error: {
+        code: "gateway_stream_terminated",
+        message: "Upstream stream ended before terminal chunk",
+        origin: "gateway",
+        upstream_finish_received: false,
+      },
+      type: "error",
+    });
+    stream.close();
+
+    await stepPromise;
+    expect(execute).toHaveBeenCalledTimes(1);
+    const retryPrompt = doStream.mock.calls[1]?.[0]?.prompt ?? [];
+    expect(retryPrompt).toContainEqual(
+      expect.objectContaining({
+        content: [
+          expect.objectContaining({
+            input: { input: { id: "item-1" }, name: "deferred_write" },
+            toolCallId: "call_deferred",
+            toolName: CALL_TOOL_NAME,
+            type: "tool-call",
+          }),
+        ],
+        role: "assistant",
+      }),
+    );
+    expect(retryPrompt).toContainEqual(
+      expect.objectContaining({
+        content: [
+          expect.objectContaining({
+            toolCallId: "call_deferred",
+            toolName: CALL_TOOL_NAME,
+            type: "tool-result",
+          }),
+        ],
+        role: "tool",
+      }),
+    );
+  });
+
+  it("blocks retrying a failed attempt when an eager call returned an authorization signal", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const authReturned = deferred();
+    const execute = vi.fn(async () => {
+      authReturned.resolve();
+      return requestAuthorization([
+        {
+          challenge: { url: "https://auth.example/start" },
+          hookUrl: "https://agent.example/hook",
+          name: "slack",
+        },
+      ]);
+    });
+
+    const doStream = vi
+      .fn<MockLanguageModelV3["doStream"]>()
+      .mockResolvedValueOnce(stream.result)
+      .mockResolvedValueOnce(replyStream("Should never retry."));
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async () => {}),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([
+        [
+          "auth_tool",
+          {
+            description: "Requires sign-in.",
+            execute,
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "auth_tool",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-signin-no-retry"), { message: "Run auth tool." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_auth",
+      toolName: "auth_tool",
+      type: "tool-call",
+    });
+    await authReturned.promise;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    stream.enqueue({
+      error: {
+        code: "gateway_stream_terminated",
+        message: "Upstream stream ended before terminal chunk",
+        origin: "gateway",
+        upstream_finish_received: false,
+      },
+      type: "error",
+    });
+    stream.close();
+
+    const step = await stepPromise;
+    expect(step.settledTurn?.isError).toBe(true);
+    expect(doStream).toHaveBeenCalledTimes(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+  });
+
+  it("cancels in-flight eager calls on turn cancellation without failure events", async () => {
+    const stream = controlledStream();
+    const execStarted = deferred();
+    const abortController = new AbortController();
+    const cancellation = new TurnCancelledError("User cancelled");
+    let toolAborted = false;
+    const events: SessionEvent[] = [];
+
+    const runStep = createTestKernel({
+      abortSignal: abortController.signal,
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "slow_tool",
+          {
+            description: "Slow tool.",
+            execute: async (_input, options) => {
+              execStarted.resolve();
+              await new Promise<void>((resolve) => {
+                options.abortSignal?.addEventListener(
+                  "abort",
+                  () => {
+                    toolAborted = true;
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+              return "cancelled";
+            },
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "slow_tool",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-cancel"), { message: "Run slow tool." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_cancel",
+      toolName: "slow_tool",
+      type: "tool-call",
+    });
+    await execStarted.promise;
+
+    abortController.abort(cancellation);
+    await expect(stepPromise).rejects.toBe(cancellation);
+    expect(toolAborted).toBe(true);
+    expect(events.some((e) => e.type === "turn.settled" && e.data.outcome === "failed")).toBe(
+      false,
+    );
+  });
+
+  it("rethrows SessionStreamWriteError from eager execution without retrying", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const doStream = vi.fn<MockLanguageModelV3["doStream"]>().mockResolvedValueOnce(stream.result);
+    let dead = false;
+    let writesAfterDeath = 0;
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        if (dead) {
+          writesAfterDeath += 1;
+          throw new SessionStreamWriteError(new Error("stream dead"));
+        }
+        if (event.type === "call.started" && event.data.callId === "call_dead") {
+          dead = true;
+          throw new SessionStreamWriteError(new Error("HTTP 503"));
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([
+        [
+          "lookup",
+          {
+            description: "Lookup.",
+            execute: async () => "ok",
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "lookup",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-dead-stream"), { message: "Lookup." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_dead",
+      toolName: "lookup",
+      type: "tool-call",
+    });
+
+    await expect(stepPromise).rejects.toBeInstanceOf(SessionStreamWriteError);
+    expect(doStream).toHaveBeenCalledTimes(1);
+    expect(writesAfterDeath).toBe(0);
+  });
+});

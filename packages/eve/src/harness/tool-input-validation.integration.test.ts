@@ -150,6 +150,7 @@ describe("framework tool input validation (real AI SDK)", () => {
           {
             name: "read_note",
             description: "Read one of Alice's notes.",
+            endsTurn: true,
             execute,
             inputSchema: jsonSchema({
               properties: { path: { type: "string" } },
@@ -227,6 +228,7 @@ describe("framework tool input validation (real AI SDK)", () => {
           {
             name: "read_note",
             description: "Read one of Alice's notes.",
+            endsTurn: true,
             execute: async () => ({ text: "Meeting moved to Friday." }),
             inputSchema: jsonSchema({ type: "object" }),
           },

@@ -168,7 +168,7 @@ describe("model attempts", () => {
     },
   );
 
-  it("gives up a run whose attempt published output, and its replacement counts on", async () => {
+  it("gives up a run whose attempt published output, carries started work, and its replacement counts on", async () => {
     const execute = vi.fn(async () => "The weekly summary.");
     const doStream = vi
       .fn<MockLanguageModelV3["doStream"]>()
@@ -183,7 +183,24 @@ describe("model attempts", () => {
 
     const facts = await runTurn(doStream, execute);
 
-    expect(execute).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(1);
+    const retryPrompt = doStream.mock.calls[1]?.[0]?.prompt ?? [];
+    expect(retryPrompt).toContainEqual(
+      expect.objectContaining({
+        content: expect.arrayContaining([
+          expect.objectContaining({ toolCallId: "call_0", type: "tool-call" }),
+        ]),
+        role: "assistant",
+      }),
+    );
+    expect(retryPrompt).toContainEqual(
+      expect.objectContaining({
+        content: expect.arrayContaining([
+          expect.objectContaining({ toolCallId: "call_0", type: "tool-result" }),
+        ]),
+        role: "tool",
+      }),
+    );
     expect(facts.map(({ data, type }) => ({ type, ...data }))).toMatchObject([
       { runId: "run_0", type: "model.requested" },
       { attempt: 0, runId: "run_0", type: "model.started" },

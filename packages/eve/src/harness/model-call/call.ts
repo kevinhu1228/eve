@@ -4,6 +4,7 @@ import {
   isStepCount,
   type LanguageModel,
   type LanguageModelCallEndEvent,
+  type LanguageModelCallStartEvent,
   type ModelMessage,
   type TelemetryOptions,
   ToolLoopAgent,
@@ -23,9 +24,15 @@ import { workingTaskIds } from "#execution/tasks/model-step.js";
 import {
   hydrateSandboxAttachments,
   moveToolResultFilesToUserMessages,
+  stageToolResultMedia,
 } from "#harness/attachment-staging.js";
 import { emitStreamContent } from "#harness/emission.js";
-import { historyCallNames, toEntryStep, toEntryStream } from "#harness/execute-call.js";
+import {
+  historyCallNames,
+  type RawModelToolCall,
+  toEntryStep,
+  toEntryStream,
+} from "#harness/execute-call.js";
 import { REPLY_TOOL_NAME } from "#protocol/reply-tool.js";
 import { SKILL_TOOL_NAME } from "#protocol/catalog-tools.js";
 import type { GenerationSteering } from "#harness/generation-steering.js";
@@ -84,9 +91,12 @@ import { withUniqueCallIds } from "./unique-call-ids.js";
 import { modelCallErrorInfo } from "./failure.js";
 import { prepareModelTools } from "./tools.js";
 import {
+  createEagerInlineCalls,
+  type EagerInlineCalls,
   executeInlineCalls,
   type InlineCallResults,
   NO_INLINE_CALLS,
+  type SettledEagerCall,
 } from "#harness/call-executor.js";
 import { extractGatewayCostUsd } from "./usage.js";
 import type { Usage } from "#protocol/session-events/envelope.js";
@@ -134,6 +144,7 @@ export class ModelCaller {
   private system: string | readonly string[] = "";
   private unkeptUsage: Usage | undefined;
   private compactionFailure: { readonly error: unknown } | undefined;
+  private blockedRetryForSignIn = false;
   private attemptIndex = 0;
   private started: number | undefined;
   private acceptedOutput = false;
@@ -172,7 +183,12 @@ export class ModelCaller {
       ...(cachedMaxOutput !== undefined && { maxOutputTokensOverride: cachedMaxOutput }),
     };
     const diagnostics = {
-      policies: [() => (this.compactionFailure === undefined ? ALLOW_RETRY : STOP_RETRY)],
+      policies: [
+        () =>
+          this.compactionFailure === undefined && !this.blockedRetryForSignIn
+            ? ALLOW_RETRY
+            : STOP_RETRY,
+      ],
       onRetry: (error: unknown) => this.prepareRetry(error),
       sessionId: this.step.session.sessionId,
       turnId: this.step.position().turnId,
@@ -187,6 +203,7 @@ export class ModelCaller {
       } catch (error) {
         throwIfSessionStreamDead(error);
         if (this.compactionFailure !== undefined) throw this.compactionFailure.error;
+        if (this.blockedRetryForSignIn) throw error;
         throwIfTurnAborted(this.step.config.abortSignal);
         this.input.generation.check();
         const { renewCredential } = this.input;
@@ -465,6 +482,7 @@ export class ModelCaller {
       options.maxOutputTokensOverride,
     );
     this.lastMaxOutputTokens = maxOutputTokens;
+    let modelCallId: string | undefined;
     const settings = {
       headers: this.attributionHeaders,
       instructions,
@@ -480,6 +498,9 @@ export class ModelCaller {
           ...historyCallNames(callMessages).keys(),
         ],
       ),
+      onLanguageModelCallStart: (event: LanguageModelCallStartEvent) => {
+        modelCallId = event.callId;
+      },
       onLanguageModelCallEnd: (event: LanguageModelCallEndEvent) => {
         attempt?.onLanguageModelCallEnd(event);
         if (generation.interrupted) return;
@@ -507,7 +528,13 @@ export class ModelCaller {
     const agent = new ToolLoopAgent(settings);
 
     try {
-      return await this.stream(agent, callMessages, hooks.stepResult, attempt?.telemetry);
+      return await this.stream(
+        agent,
+        callMessages,
+        hooks.stepResult,
+        attempt?.telemetry,
+        () => modelCallId,
+      );
     } catch (error) {
       throwIfSessionStreamDead(error);
       generation.check();
@@ -523,68 +550,165 @@ export class ModelCaller {
     messages: ModelMessage[],
     stepResultPromise: Promise<HarnessStepResult>,
     telemetry: TelemetryOptions | undefined,
+    getModelCallId: () => string | undefined,
   ): Promise<HarnessStepResult> {
     const { step } = this;
     const { catalog, generation } = this.input;
     const excludedActionToolNames = new Set([REPLY_TOOL_NAME]);
     const streamResult = await agent.stream({ abortSignal: generation.signal, messages });
+    const rawToolCalls = new Map<string, RawModelToolCall>();
+    let attemptAbandoned = false;
     const publish: typeof step.publish = async (publication, published) => {
+      if (attemptAbandoned) return;
       this.acceptedOutput = true;
       await step.publish(publication, published);
     };
-    const { invalidInputToolCallIds, trailingInlineToolResultParts } = await emitStreamContent(
-      publish,
-      step.position(),
-      toEntryStream(
-        interruptStreamOnFailure(streamResult.fullStream, generation.signal),
-        catalog.resolve,
-      ),
-      {
-        excludedActionToolNames,
-        held: step.finalReplyOnly && workingTaskIds(step.session).length > 0,
-        finalReplyOnly: step.finalReplyOnly,
-        sessionCall: (callId) => step.view().projection.view.calls[callId],
-        tools: catalog,
-        interruptSignal: generation.signal,
-      },
-    );
-    throwIfTurnAborted(step.config.abortSignal);
-    generation.check();
-    const [stepResult, responseMessages] = toEntryStep(
-      ...(await Promise.all([stepResultPromise, streamResult.responseMessages])),
-      catalog.resolve,
-    );
-    assertUsableResponse(stepResult, responseMessages, {
-      allowEmptyStop: !step.hasDelegatedCaller,
-      hasInlineResults: trailingInlineToolResultParts.length > 0,
-    });
-    const calls = await this.runInlineCalls(stepResult, messages, {
-      excludedCallIds: invalidInputToolCallIds,
+    const eager = createEagerInlineCalls({
+      abortSignal: generation.signal,
+      approvalMemory: this.input.approvalMemory,
+      beforeExecute: () => generation.protectToolExecution(),
+      messages,
+      modelCallId: getModelCallId,
       telemetry,
+      tools: catalog,
     });
-    const notRun = answerSkippedToolCalls(stepResult, catalog, invalidInputToolCallIds);
-    this.unkeptUsage = undefined;
-    await emitStepActions(step.publish, step.position(), stepResult, notRun);
-    return withCallResults({
-      answers: [...trailingInlineToolResultParts, ...notRun],
-      calls,
-      invalidInputToolCallIds,
-      responseMessages,
-      stepResult,
+    try {
+      const { invalidInputToolCallIds, trailingInlineToolResultParts } = await emitStreamContent(
+        publish,
+        step.position(),
+        toEntryStream(
+          interruptStreamOnFailure(streamResult.fullStream, generation.signal),
+          catalog.resolve,
+          (raw) => {
+            rawToolCalls.set(raw.toolCallId, raw);
+          },
+        ),
+        {
+          excludedActionToolNames,
+          held: step.finalReplyOnly && workingTaskIds(step.session).length > 0,
+          finalReplyOnly: step.finalReplyOnly,
+          onToolCall: (toolCall, streamPublish) => eager.observe(toolCall, streamPublish),
+          sessionCall: (callId) => step.view().projection.view.calls[callId],
+          tools: catalog,
+          interruptSignal: generation.signal,
+        },
+      );
+      throwIfTurnAborted(step.config.abortSignal);
+      generation.check();
+      const [stepResult, responseMessages] = toEntryStep(
+        ...(await Promise.all([stepResultPromise, streamResult.responseMessages])),
+        catalog.resolve,
+      );
+      assertUsableResponse(stepResult, responseMessages, {
+        allowEmptyStop: !step.hasDelegatedCaller,
+        hasInlineResults: trailingInlineToolResultParts.length > 0,
+      });
+      const { calls, handledCallIds } = await this.runInlineCalls(stepResult, messages, {
+        eager,
+        excludedCallIds: invalidInputToolCallIds,
+        telemetry,
+      });
+      const notRun = answerSkippedToolCalls(
+        stepResult,
+        catalog,
+        handledCallIds.size === 0
+          ? invalidInputToolCallIds
+          : new Set([...invalidInputToolCallIds, ...handledCallIds]),
+      );
+      this.unkeptUsage = undefined;
+      await emitStepActions(step.publish, step.position(), stepResult, notRun);
+      return withCallResults({
+        answers: [...trailingInlineToolResultParts, ...notRun],
+        calls,
+        invalidInputToolCallIds,
+        responseMessages,
+        stepResult,
+      });
+    } catch (error) {
+      if (isDeadStream(error) || step.config.abortSignal?.aborted === true) {
+        attemptAbandoned = true;
+        const eagerStreamError = await eager.abort(error);
+        throwIfSessionStreamDead(error);
+        throwIfSessionStreamDead(eagerStreamError);
+        throw error;
+      }
+      try {
+        const settled = await eager.settleStarted(step.publish);
+        attemptAbandoned = true;
+        if (settled.hasSignIn) this.blockedRetryForSignIn = true;
+        await this.commitCarriedEagerWork(settled.calls, rawToolCalls);
+      } catch (settleError) {
+        attemptAbandoned = true;
+        const eagerStreamError = await eager.abort(settleError);
+        throwIfSessionStreamDead(settleError);
+        throwIfSessionStreamDead(eagerStreamError);
+        throwIfTurnAborted(step.config.abortSignal);
+      }
+      throw error;
+    }
+  }
+
+  private async commitCarriedEagerWork(
+    calls: readonly SettledEagerCall[],
+    rawToolCalls: ReadonlyMap<string, RawModelToolCall>,
+  ): Promise<void> {
+    const carried = calls.filter((entry) => entry.outcome.settled.length > 0);
+    if (carried.length === 0) return;
+    const assistantContent = carried.map(({ call }) => {
+      const raw = rawToolCalls.get(call.toolCallId);
+      return {
+        input: raw === undefined ? call.input : raw.input,
+        toolCallId: call.toolCallId,
+        toolName: raw === undefined ? call.toolName : raw.toolName,
+        type: "tool-call" as const,
+      };
     });
+    const toolContent = carried.flatMap(({ call, outcome }) => {
+      const toolName = rawToolCalls.get(call.toolCallId)?.toolName ?? call.toolName;
+      return outcome.settled.map(({ part }) => ({ ...part, toolName }));
+    });
+    const staged = await stageToolResultMedia([
+      { content: assistantContent, role: "assistant" },
+      { content: toolContent, role: "tool" },
+    ]);
+    const nextHistory = [...this.request.history, ...staged];
+    this.prompt.messages = nextHistory;
+    this.projectedMessages = projectPrompt(this.prompt);
+    this.request = { ...this.request, history: nextHistory };
+    this.step.ctx.set(HistoryStateKey, this.request.historyState);
+    this.step.session = changeHistory(this.step.session, { extend: nextHistory });
   }
 
   private async runInlineCalls(
     stepResult: HarnessStepResult,
     messages: readonly ModelMessage[],
     options: {
+      readonly eager: EagerInlineCalls;
       readonly excludedCallIds?: ReadonlySet<string>;
       readonly telemetry: TelemetryOptions | undefined;
     },
-  ): Promise<InlineCallResults> {
+  ): Promise<{ readonly calls: InlineCallResults; readonly handledCallIds: ReadonlySet<string> }> {
     const { finishReason } = stepResult;
-    if (finishReason !== "stop" && finishReason !== "tool-calls") return NO_INLINE_CALLS;
     const { step } = this;
+    if (finishReason !== "stop" && finishReason !== "tool-calls") {
+      const settled = await options.eager.settleStarted(step.publish);
+      throwIfTurnAborted(step.config.abortSignal);
+      if (settled.calls.length === 0) {
+        return { calls: NO_INLINE_CALLS, handledCallIds: new Set() };
+      }
+      return {
+        calls: {
+          approvals: [],
+          parts: settled.calls.flatMap(({ outcome }) => outcome.settled.map((r) => r.part)),
+          promotedTasks: [],
+          signIns: settled.calls.flatMap(({ outcome }) =>
+            outcome.signIn === undefined ? [] : [outcome.signIn],
+          ),
+          toolResults: settled.calls.flatMap(({ outcome }) => outcome.toolResults),
+        },
+        handledCallIds: new Set(settled.calls.map(({ call }) => call.toolCallId)),
+      };
+    }
     let notifiedInlineUsage = false;
     const results = await executeInlineCalls({
       abortSignal: this.input.generation.signal,
@@ -601,6 +725,7 @@ export class ModelCaller {
           );
         }
       },
+      eager: options.eager,
       excludedCallIds: options.excludedCallIds ?? new Set(),
       messages,
       modelCallId: stepResult.callId,
@@ -609,8 +734,12 @@ export class ModelCaller {
       toolCalls: (stepResult.toolCalls ?? []) as TypedToolCall<ToolSet>[],
       tools: this.input.catalog,
     });
+    const strayStreamError = await options.eager.abort(
+      new Error("Eager call omitted from step result."),
+    );
+    throwIfSessionStreamDead(strayStreamError);
     throwIfTurnAborted(step.config.abortSignal);
-    return results;
+    return { calls: results, handledCallIds: new Set() };
   }
 }
 
@@ -664,4 +793,13 @@ function extractReasoningTail(
 
 function isAbortError(error: unknown): boolean {
   return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+}
+
+function isDeadStream(error: unknown): boolean {
+  try {
+    throwIfSessionStreamDead(error);
+    return false;
+  } catch {
+    return true;
+  }
 }
