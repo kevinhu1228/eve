@@ -101,6 +101,7 @@ import {
 import { extractGatewayCostUsd } from "./usage.js";
 import type { Usage } from "#protocol/session-events/envelope.js";
 import type { AgentReasoningDefinition } from "#shared/agent-definition.js";
+import { cancelPromotedTasks } from "#tools/task-handoff.js";
 
 const environment = process.env.NODE_ENV ?? "unknown";
 
@@ -635,7 +636,11 @@ export class ModelCaller {
       try {
         const settled = await eager.settleStarted(step.publish);
         attemptAbandoned = true;
-        if (settled.hasSignIn) this.blockedRetryForSignIn = true;
+        const promoted = settled.calls.flatMap(({ outcome }) =>
+          outcome.promoted === undefined ? [] : [outcome.promoted],
+        );
+        if (promoted.length > 0) await cancelPromotedTasks(promoted);
+        if (settled.hasSignIn || promoted.length > 0) this.blockedRetryForSignIn = true;
         await this.commitCarriedEagerWork(settled.calls, rawToolCalls);
       } catch (settleError) {
         attemptAbandoned = true;
@@ -690,40 +695,49 @@ export class ModelCaller {
   ): Promise<{ readonly calls: InlineCallResults; readonly handledCallIds: ReadonlySet<string> }> {
     const { finishReason } = stepResult;
     const { step } = this;
+    let notifiedInlineUsage = false;
+    const notifyInlineUsage = () => {
+      if (notifiedInlineUsage) return;
+      notifiedInlineUsage = true;
+      this.input.onBeforeInlineCalls?.(
+        runUsageOf({
+          costUsd: extractGatewayCostUsd(stepResult.providerMetadata),
+          usage: stepResult.usage,
+        }),
+      );
+    };
     if (finishReason !== "stop" && finishReason !== "tool-calls") {
+      if (options.eager.hasStarted()) notifyInlineUsage();
       const settled = await options.eager.settleStarted(step.publish);
+      const promoted = settled.calls.flatMap(({ outcome }) =>
+        outcome.promoted === undefined ? [] : [outcome.promoted],
+      );
+      if (promoted.length > 0) await cancelPromotedTasks(promoted);
       throwIfTurnAborted(step.config.abortSignal);
-      if (settled.calls.length === 0) {
+      const completedCalls = settled.calls.filter(({ outcome }) => outcome.promoted === undefined);
+      if (completedCalls.length === 0) {
         return { calls: NO_INLINE_CALLS, handledCallIds: new Set() };
       }
       return {
         calls: {
           approvals: [],
-          parts: settled.calls.flatMap(({ outcome }) => outcome.settled.map((r) => r.part)),
+          parts: completedCalls.flatMap(({ outcome }) => outcome.settled.map((r) => r.part)),
           promotedTasks: [],
-          signIns: settled.calls.flatMap(({ outcome }) =>
+          signIns: completedCalls.flatMap(({ outcome }) =>
             outcome.signIn === undefined ? [] : [outcome.signIn],
           ),
-          toolResults: settled.calls.flatMap(({ outcome }) => outcome.toolResults),
+          toolResults: completedCalls.flatMap(({ outcome }) => outcome.toolResults),
         },
-        handledCallIds: new Set(settled.calls.map(({ call }) => call.toolCallId)),
+        handledCallIds: new Set(completedCalls.map(({ call }) => call.toolCallId)),
       };
     }
-    let notifiedInlineUsage = false;
+    if (options.eager.hasStarted()) notifyInlineUsage();
     const results = await executeInlineCalls({
       abortSignal: this.input.generation.signal,
       approvalMemory: this.input.approvalMemory,
       beforeExecute: () => {
         this.input.generation.protectToolExecution();
-        if (!notifiedInlineUsage) {
-          notifiedInlineUsage = true;
-          this.input.onBeforeInlineCalls?.(
-            runUsageOf({
-              costUsd: extractGatewayCostUsd(stepResult.providerMetadata),
-              usage: stepResult.usage,
-            }),
-          );
-        }
+        notifyInlineUsage();
       },
       eager: options.eager,
       excludedCallIds: options.excludedCallIds ?? new Set(),

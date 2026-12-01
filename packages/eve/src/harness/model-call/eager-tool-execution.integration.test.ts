@@ -13,6 +13,7 @@ import { createTestKernel } from "#internal/testing/kernel.js";
 import { eachEvent } from "#internal/testing/session-machine.js";
 import { CALL_TOOL_NAME } from "#protocol/catalog-tools.js";
 import type { SessionEvent } from "#protocol/session-event.js";
+import { canPromoteToTask, promoteToTask } from "#tools/task-handoff.js";
 
 type StreamResult = Awaited<ReturnType<MockLanguageModelV3["doStream"]>>;
 type StreamPart = StreamResult["stream"] extends ReadableStream<infer Part> ? Part : never;
@@ -896,5 +897,204 @@ describe("eager inline tool execution with carried-forward history (real AI SDK)
     await expect(stepPromise).rejects.toBeInstanceOf(SessionStreamWriteError);
     expect(doStream).toHaveBeenCalledTimes(1);
     expect(writesAfterDeath).toBe(0);
+  });
+
+  it("does not hang cancellation when an eager approval policy ignores abortSignal", async () => {
+    const stream = controlledStream();
+    const policyEntered = deferred();
+    const abortController = new AbortController();
+    const cancellation = new TurnCancelledError("Cancelled during approval");
+    const ctx = new ContextContainer();
+    ctx.set(SessionKey, {
+      auth: { current: null, initiator: null },
+      sessionId: "eager-uncooperative-approval",
+      turn: { id: "turn_0", sequence: 0 },
+    });
+
+    const runStep = createTestKernel({
+      abortSignal: abortController.signal,
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async () => {}),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "gated_tool",
+          {
+            approval: () => {
+              policyEntered.resolve();
+              return new Promise(() => {});
+            },
+            description: "Gated tool.",
+            execute: async () => "never",
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "gated_tool",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = contextStorage.run(ctx, () =>
+      runStep(session("eager-uncooperative-approval"), { message: "Check gated tool." }),
+    );
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_gate",
+      toolName: "gated_tool",
+      type: "tool-call",
+    });
+    await policyEntered.promise;
+
+    abortController.abort(cancellation);
+    await expect(stepPromise).rejects.toBe(cancellation);
+  });
+
+  it("aborts slow sibling eager calls immediately when post-drain publish throws SessionStreamWriteError", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const fastGate = deferred();
+    const slowStarted = deferred();
+    let slowAborted = false;
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        if (event.type === "call.settled" && event.data.callId === "call_fast") {
+          throw new SessionStreamWriteError(new Error("post-drain HTTP 503"));
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "lookup",
+          {
+            description: "Lookup.",
+            execute: async (input: { readonly id: string }, options) => {
+              if (input.id === "fast") {
+                await fastGate.promise;
+                return "fast-done";
+              }
+              slowStarted.resolve();
+              await new Promise<void>((resolve) => {
+                options.abortSignal?.addEventListener(
+                  "abort",
+                  () => {
+                    slowAborted = true;
+                    resolve();
+                  },
+                  { once: true },
+                );
+              });
+              return "slow-done";
+            },
+            inputSchema: jsonSchema({
+              properties: { id: { type: "string" } },
+              required: ["id"],
+              type: "object",
+            }),
+            name: "lookup",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-post-drain-dead"), { message: "Lookup two." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: JSON.stringify({ id: "fast" }),
+      toolCallId: "call_fast",
+      toolName: "lookup",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: JSON.stringify({ id: "slow" }),
+      toolCallId: "call_slow",
+      toolName: "lookup",
+      type: "tool-call",
+    });
+    await slowStarted.promise;
+
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    fastGate.resolve();
+
+    await expect(stepPromise).rejects.toBeInstanceOf(SessionStreamWriteError);
+    expect(slowAborted).toBe(true);
+  });
+
+  it("allows runtime task promotion during eager execution and cancels promoted work on stream failure", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+
+    const stream = controlledStream();
+    const promotedReady = deferred();
+    const onCancel = vi.fn();
+    let sawPromotable = false;
+
+    const doStream = vi
+      .fn<MockLanguageModelV3["doStream"]>()
+      .mockResolvedValueOnce(stream.result)
+      .mockResolvedValueOnce(replyStream("Should not retry."));
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async () => {}),
+      resolveModel: async () => new MockLanguageModelV3({ doStream }),
+      tools: new Map([
+        [
+          "dynamic_job",
+          {
+            description: "Dynamically promotes to a task.",
+            execute: async () => {
+              sawPromotable = canPromoteToTask();
+              promotedReady.resolve();
+              return promoteToTask({
+                handoff: { job: "work" },
+                onCancel,
+                workflowId: "workflow//test//job",
+              });
+            },
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "dynamic_job",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-promote-cancel"), { message: "Run dynamic job." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_job",
+      toolName: "dynamic_job",
+      type: "tool-call",
+    });
+    await promotedReady.promise;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    stream.enqueue({
+      error: {
+        code: "gateway_stream_terminated",
+        message: "Upstream stream ended before terminal chunk",
+        origin: "gateway",
+        upstream_finish_received: false,
+      },
+      type: "error",
+    });
+    stream.close();
+
+    const step = await stepPromise;
+    expect(sawPromotable).toBe(true);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(step.settledTurn?.isError).toBe(true);
+    expect(doStream).toHaveBeenCalledTimes(1);
   });
 });

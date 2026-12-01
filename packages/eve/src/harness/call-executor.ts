@@ -266,7 +266,6 @@ async function runClearedToolCall(
       );
       throwIfSessionStreamDead(error);
       throwIfTurnAborted(input.abortSignal);
-      if (abandon?.aborted === true) throw error;
       logError(log, "tool execution failed", error, { toolName, toolCallId: callId });
       failed = true;
       thrown = toError(error);
@@ -573,6 +572,7 @@ export interface SettledEagerWork {
 export interface EagerInlineCalls {
   observe(toolCall: TypedToolCall<ToolSet>, streamPublish: HandleEventFn): void;
   take(callId: string): EagerInlineCallEntry | undefined;
+  hasStarted(): boolean;
   settleStarted(fallbackPublish: HandleEventFn): Promise<SettledEagerWork>;
   abort(reason: unknown): Promise<SessionStreamWriteError | undefined>;
 }
@@ -627,7 +627,18 @@ export function createEagerInlineCalls(input: {
 
       const guardedPublish: HandleEventFn = async (publication, publishedMessages) => {
         if (abandoned) return;
-        await streamPublish(publication, publishedMessages);
+        try {
+          await streamPublish(publication, publishedMessages);
+        } catch (error) {
+          const dead = findStreamWriteError(error);
+          if (dead !== undefined) {
+            abandoned = true;
+            noNewStarts = true;
+            if (!gateAbort.signal.aborted) gateAbort.abort(dead);
+            if (!attemptAbort.signal.aborted) attemptAbort.abort(dead);
+          }
+          throw error;
+        }
       };
 
       const sequence = nextSequence++;
@@ -635,12 +646,15 @@ export function createEagerInlineCalls(input: {
       const promise = (async (): Promise<EagerCallResolution> => {
         try {
           if (gateSignal.aborted || abandoned || noNewStarts) return { kind: "aborted" };
-          const decision = await decideApproval(definition, {
-            abortSignal: gateSignal,
-            approvalMemory: input.approvalMemory,
-            callId: toolCall.toolCallId,
-            input: toolCall.input,
-          });
+          const decision = await raceAbort(
+            decideApproval(definition, {
+              abortSignal: gateSignal,
+              approvalMemory: input.approvalMemory,
+              callId: toolCall.toolCallId,
+              input: toolCall.input,
+            }),
+            gateSignal,
+          );
           if (gateSignal.aborted || abandoned || noNewStarts) return { kind: "aborted" };
           if (decision.awaitsPerson === true || decision.denied) {
             return { kind: "decided", decision };
@@ -648,22 +662,24 @@ export function createEagerInlineCalls(input: {
           if (decision.clearance === undefined) {
             throw new Error(`Call "${toolCall.toolCallId}" has no clearance to run.`);
           }
-          const outcome = await runClearedToolCall(
-            { callId: toolCall.toolCallId, input: toolCall.input, toolName: toolCall.toolName },
-            {
-              abortSignal: executionSignal,
-              beforeExecute: input.beforeExecute,
-              definition,
-              messages: input.messages,
-              modelCallId: input.modelCallId(),
-              onStarted: () => {
-                state.started = true;
+          const outcome = await withTaskPromotionAllowed(true, () =>
+            runClearedToolCall(
+              { callId: toolCall.toolCallId, input: toolCall.input, toolName: toolCall.toolName },
+              {
+                abortSignal: executionSignal,
+                beforeExecute: input.beforeExecute,
+                definition,
+                messages: input.messages,
+                modelCallId: input.modelCallId(),
+                onStarted: () => {
+                  state.started = true;
+                },
+                publish: guardedPublish,
+                telemetry: input.telemetry,
               },
-              publish: guardedPublish,
-              telemetry: input.telemetry,
-            },
-            "evaluate",
-            decision.clearance,
+              "evaluate",
+              decision.clearance!,
+            ),
           );
           if (!state.started && (executionSignal.aborted || abandoned)) {
             return { kind: "aborted" };
@@ -690,6 +706,13 @@ export function createEagerInlineCalls(input: {
       const entry = entries.get(callId);
       if (entry !== undefined) entries.delete(callId);
       return entry;
+    },
+
+    hasStarted() {
+      for (const entry of entries.values()) {
+        if (entry.started) return true;
+      }
+      return false;
     },
 
     async settleStarted(fallbackPublish) {
@@ -759,13 +782,20 @@ export function createEagerInlineCalls(input: {
       entries.clear();
       if (remaining.length === 0) return undefined;
       const settled = await Promise.allSettled(remaining.map((entry) => entry.promise));
+      const promoted: PromotedTaskCall[] = [];
+      let streamError: SessionStreamWriteError | undefined;
       for (const result of settled) {
         if (result.status === "rejected") {
-          const dead = findStreamWriteError(result.reason);
-          if (dead !== undefined) return dead;
+          streamError ??= findStreamWriteError(result.reason);
+        } else if (
+          result.value.kind === "executed" &&
+          result.value.outcome.promoted !== undefined
+        ) {
+          promoted.push(result.value.outcome.promoted);
         }
       }
-      return undefined;
+      if (promoted.length > 0) await cancelPromotedTasks(promoted);
+      return streamError;
     },
   };
 }
