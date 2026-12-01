@@ -8,7 +8,6 @@ import { toolOutput, type ToolModelOutput } from "#tools/model-output.js";
 import { toolLabel } from "#tools/tool-label.js";
 import { defineTool, type ToolDefinition } from "#tools/definition.js";
 import { defineJsonSchema } from "#tools/schema.js";
-import { attachSandboxPrewarm } from "#tools/prewarm.js";
 
 export type { GrepToolInput, GrepToolOutput };
 
@@ -84,20 +83,18 @@ export const GREP_OUTPUT_SCHEMA = defineJsonSchema<GrepToolOutput>({
 /**
  * Framework-owned executor that delegates to the default sandbox.
  */
-export const grep: ToolDefinition<GrepToolInput, GrepToolOutput> = attachSandboxPrewarm(
-  frameworkTool(
-    defineTool({
-      label: { start: (input) => toolLabel("Search", input.pattern) },
-      description:
-        "Search sandbox files with ripgrep (or a POSIX fallback). Start with files_with_matches and a narrow path or glob; use content for matching lines or count for totals. Includes hidden files, excludes .git; ripgrep respects .gitignore. The POSIX fallback does not read .gitignore. Output is bounded by rows and bytes.",
-      async execute(input, ctx) {
-        return await executeGrepSearch(input, await ctx.getSandbox(), ctx.abortSignal);
-      },
-      inputSchema: GREP_INPUT_SCHEMA,
-      outputSchema: GREP_OUTPUT_SCHEMA,
-      toModelOutput: grepModelOutput,
-    }),
-  ),
+export const grep: ToolDefinition<GrepToolInput, GrepToolOutput> = frameworkTool(
+  defineTool({
+    label: { start: (input) => toolLabel("Search", input.pattern) },
+    description:
+      "Search sandbox files with ripgrep (or a POSIX fallback). Start with files_with_matches and a narrow path or glob; use content for matching lines or count for totals. Includes hidden files, excludes .git; ripgrep respects .gitignore. The POSIX fallback does not read .gitignore. Output is bounded by rows and bytes.",
+    async execute(input, ctx) {
+      return await executeGrepSearch(input, await ctx.getSandbox(), ctx.abortSignal);
+    },
+    inputSchema: GREP_INPUT_SCHEMA,
+    outputSchema: GREP_OUTPUT_SCHEMA,
+    toModelOutput: grepModelOutput,
+  }),
 );
 
 const GREP_OUTPUT_KEYS = new Set(["content", "matchCount", "outputMode", "path", "truncated"]);
@@ -123,5 +120,7 @@ function isGrepResult(output: unknown): output is GrepToolOutput {
   );
 }
 
+sandboxPrewarm(grep);
+
 export default grep;
-import { frameworkTool } from "./framework-tool.js";
+import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";

@@ -5,12 +5,11 @@ import {
   resolveBashYieldSeconds,
   type BashInput,
 } from "#execution/sandbox/bash.js";
-import { frameworkTool, promotesToTask } from "./framework-tool.js";
+import { frameworkTool, promotesToTask, sandboxPrewarm } from "./framework-tool.js";
 import { toolOutput, type ToolModelOutput } from "#tools/model-output.js";
 import { toolLabel } from "#tools/tool-label.js";
 import { defineTool, type ToolDefinition } from "#tools/definition.js";
 import { defineJsonSchema } from "#tools/schema.js";
-import { attachSandboxPrewarm } from "#tools/prewarm.js";
 
 /** Input to the provided `bash` tool: the command to run and how long to wait for it. */
 export interface BashToolInput {
@@ -102,34 +101,33 @@ export function createBashTool(
   options: BashToolOptions = {},
 ): ToolDefinition<BashToolInput, BashToolOutput> {
   const yieldSeconds = resolveBashYieldSeconds(options.yieldSeconds);
-  return attachSandboxPrewarm(
-    frameworkTool(
-      defineTool({
-        label: { start: (input) => toolLabel("Run", input.command) },
-        description: `Execute a shell command in the workspace. Pass an explicit \`timeout\` (up to ${BASH_MAX_YIELD_SECONDS}s) to kill on expiry, or omit / pass >${BASH_MAX_YIELD_SECONDS}s to wait up to ${yieldSeconds}s then continue as a background task whose result arrives on completion. Returns stdout, then any stderr under \`[stderr]\` (or \`(no output)\`); non-zero exits end with \`[exit code: N]\`.`,
-        execute: promotesToTask(async (input, ctx) => {
-          const bashInput = input as BashInput;
-          const onTimeout =
-            bashInput.timeout !== undefined &&
-            Number.isFinite(bashInput.timeout) &&
-            bashInput.timeout <= BASH_MAX_YIELD_SECONDS
-              ? "kill"
-              : "background";
-          return await executeBashOnSandbox(await ctx.getSandbox(), bashInput, {
-            abortSignal: ctx.abortSignal,
-            onTimeout,
-            yieldSeconds,
-          });
-        }),
-        inputSchema:
-          yieldSeconds === BASH_YIELD_SECONDS
-            ? BASH_INPUT_SCHEMA
-            : createBashInputSchema(yieldSeconds),
-        outputSchema: BASH_OUTPUT_SCHEMA,
-        toModelOutput: bashModelOutput,
+  const tool = frameworkTool(
+    defineTool({
+      label: { start: (input) => toolLabel("Run", input.command) },
+      description: `Execute a shell command in the workspace. Pass an explicit \`timeout\` (up to ${BASH_MAX_YIELD_SECONDS}s) to kill on expiry, or omit / pass >${BASH_MAX_YIELD_SECONDS}s to wait up to ${yieldSeconds}s then continue as a background task whose result arrives on completion. Returns stdout, then any stderr under \`[stderr]\` (or \`(no output)\`); non-zero exits end with \`[exit code: N]\`.`,
+      execute: promotesToTask(async (input, ctx) => {
+        const bashInput = input as BashInput;
+        const onTimeout =
+          bashInput.timeout !== undefined &&
+          Number.isFinite(bashInput.timeout) &&
+          bashInput.timeout <= BASH_MAX_YIELD_SECONDS
+            ? "kill"
+            : "background";
+        return await executeBashOnSandbox(await ctx.getSandbox(), bashInput, {
+          abortSignal: ctx.abortSignal,
+          onTimeout,
+          yieldSeconds,
+        });
       }),
-    ),
+      inputSchema:
+        yieldSeconds === BASH_YIELD_SECONDS
+          ? BASH_INPUT_SCHEMA
+          : createBashInputSchema(yieldSeconds),
+      outputSchema: BASH_OUTPUT_SCHEMA,
+      toModelOutput: bashModelOutput,
+    }),
   );
+  return sandboxPrewarm(tool);
 }
 
 /**

@@ -53,98 +53,41 @@ export function toEntryStep<T extends ModelMessage>(
 
 const MAX_PREWARM_INPUT_BUFFER_CHARS = 512;
 
-export function extractTopLevelStringField(
-  jsonPrefix: string,
-  fieldName: string,
-): string | undefined {
+export function extractTopLevelStringField(prefix: string, field: string): string | undefined {
   let depth = 0;
-  let i = 0;
   let expectKey = false;
-  let awaitingColon = false;
-  let awaitingTargetValue = false;
-
-  const readString = (
-    start: number,
-  ): { readonly end: number; readonly value: string } | undefined => {
-    let j = start + 1;
-    while (j < jsonPrefix.length) {
-      const ch = jsonPrefix[j]!;
-      if (ch === "\\") {
-        j += 2;
-        continue;
-      }
-      if (ch === '"') {
+  let pending = false;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const ch = prefix[i]!;
+    if (ch === '"') {
+      let end = i + 1;
+      while (end < prefix.length && prefix[end] !== '"') end += prefix[end] === "\\" ? 2 : 1;
+      if (end >= prefix.length) return undefined;
+      if (depth === 1 && (expectKey || pending)) {
         try {
-          const parsed: unknown = JSON.parse(jsonPrefix.slice(start, j + 1));
-          return typeof parsed === "string" ? { end: j + 1, value: parsed } : undefined;
+          const value: unknown = JSON.parse(prefix.slice(i, end + 1));
+          if (typeof value !== "string") return undefined;
+          if (pending) return value;
+          pending = value === field;
+          expectKey = false;
         } catch {
           return undefined;
         }
       }
-      j += 1;
-    }
-    return undefined;
-  };
-
-  while (i < jsonPrefix.length) {
-    const ch = jsonPrefix[i]!;
-    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      const str = readString(i);
-      if (str === undefined) return undefined;
-      if (depth === 1) {
-        if (expectKey) {
-          expectKey = false;
-          awaitingColon = true;
-          awaitingTargetValue = str.value === fieldName;
-        } else if (awaitingTargetValue) {
-          return str.value;
-        }
-      }
-      i = str.end;
-      continue;
-    }
-    if (ch === "{") {
+      i = end;
+    } else if (ch === "{" || ch === "[") {
       depth += 1;
-      if (depth === 1) expectKey = true;
-      else awaitingTargetValue = false;
-      i += 1;
-      continue;
+      if (depth === 1 && ch === "{") expectKey = true;
+      else pending = false;
+    } else if (ch === "}" || ch === "]") {
+      if ((depth -= 1) <= 0) return undefined;
+      pending = false;
+    } else if (depth === 1 && ch === ",") {
+      expectKey = true;
+      pending = false;
+    } else if (depth === 1 && ch !== ":" && !/\s/u.test(ch)) {
+      pending = false;
     }
-    if (ch === "}") {
-      depth -= 1;
-      if (depth <= 0) return undefined;
-      awaitingColon = false;
-      awaitingTargetValue = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      depth += 1;
-      awaitingTargetValue = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "]") {
-      depth -= 1;
-      i += 1;
-      continue;
-    }
-    if (depth === 1) {
-      if (ch === ":" && awaitingColon) {
-        awaitingColon = false;
-      } else if (ch === ",") {
-        expectKey = true;
-        awaitingColon = false;
-        awaitingTargetValue = false;
-      } else if (awaitingTargetValue) {
-        awaitingTargetValue = false;
-      }
-    }
-    i += 1;
   }
   return undefined;
 }

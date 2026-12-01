@@ -8,22 +8,20 @@ import { ConnectionRegistryKey } from "#context/providers/connection-key.js";
 import { createToolExecuteWithAuth, createToolPrewarmWithAuth } from "#execution/tool-auth.js";
 import { PendingAuthorizationResultKey } from "#harness/authorization.js";
 import type { HarnessToolDefinition } from "#harness/execute-tool.js";
+import { foldPublication } from "#harness/session-machine/current.js";
 import type { HarnessSession } from "#harness/types.js";
 import { createTestKernel } from "#internal/testing/kernel.js";
-import { foldPublication } from "#harness/session-machine/current.js";
 import { mockSandbox } from "#internal/testing/mocks/mock-sandbox.js";
-import { eachEvent } from "#internal/testing/session-machine.js";
 import { CALL_TOOL_NAME } from "#protocol/catalog-tools.js";
 import type { ConnectionRegistry } from "#runtime/connections/registry-types.js";
 import type { ResolvedConnectionDefinition } from "#runtime/types.js";
-import type { SandboxAccess } from "#sandbox/state.js";
 import type {
   ConnectionClient,
   ConnectionToolMetadata,
   TokenResult,
 } from "#shared/connection-types.js";
 import type { ToolAuthProvider, ToolContext } from "#tools/definition.js";
-import { attachSandboxPrewarm, attachToolPrewarm, readToolPrewarm } from "#tools/prewarm.js";
+import { attachToolPrewarm, readToolPrewarm } from "#tools/provided/framework-tool.js";
 import { createBashTool } from "#tools/provided/bash.js";
 import { readFile } from "#tools/provided/read-file.js";
 
@@ -41,12 +39,10 @@ const usage = {
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
+  const promise = new Promise<T>((res) => {
     resolve = res;
-    reject = rej;
   });
-  return { promise, reject, resolve };
+  return { promise, resolve };
 }
 
 function controlledStream() {
@@ -59,117 +55,92 @@ function controlledStream() {
   return {
     close: () => controller.close(),
     enqueue: (part: StreamPart) => controller.enqueue(part),
+    finish(id: string, toolName: string, input: string) {
+      controller.enqueue({ delta: input, id, type: "tool-input-delta" });
+      controller.enqueue({ id, type: "tool-input-end" });
+      controller.enqueue({ input, toolCallId: id, toolName, type: "tool-call" });
+      controller.enqueue({
+        finishReason: { raw: undefined, unified: "tool-calls" },
+        type: "finish",
+        usage,
+      });
+      controller.close();
+    },
     result: { stream } satisfies StreamResult,
   };
 }
 
-const finish = (unified: "stop" | "tool-calls"): StreamPart => ({
-  finishReason: { raw: undefined, unified },
-  type: "finish",
-  usage,
-});
-
-function session(id: string): HarnessSession {
-  return {
-    compaction: {},
-    continuationToken: `http:${id}`,
-    history: [],
-    sessionId: id,
-  };
-}
-
-function createMockSandboxAccess(onPrepare?: () => void): {
-  readonly access: SandboxAccess;
-  readonly prepare: ReturnType<typeof vi.fn>;
-} {
-  const mock = mockSandbox();
-  const prepare = vi.fn(() => {
-    onPrepare?.();
-  });
-  const access: SandboxAccess = {
-    ...mock.access,
-    prepare,
-  };
-  return { access, prepare };
-}
-
-function createContext(sessionId: string): ContextContainer {
+function createSetup(sessionId: string, onPrepare?: () => void) {
   const ctx = new ContextContainer();
-  ctx.set(AuthKey, {
+  const auth = {
     attributes: {},
     authenticator: "test",
     issuer: "test",
     principalId: "alice",
-    principalType: "user",
-  });
+    principalType: "user" as const,
+  };
+  ctx.set(AuthKey, auth);
   ctx.set(SessionKey, {
-    auth: { current: ctx.get(AuthKey)!, initiator: ctx.get(AuthKey)! },
+    auth: { current: auth, initiator: auth },
     sessionId,
     turn: { id: "turn_0", sequence: 0 },
   });
-  return ctx;
+  const prepare = vi.fn(() => onPrepare?.());
+  ctx.setVirtualContext(SandboxKey, { ...mockSandbox().access, prepare });
+  const session: HarnessSession = {
+    compaction: {},
+    continuationToken: `http:${sessionId}`,
+    history: [],
+    sessionId,
+  };
+  return { ctx, prepare, session };
 }
 
 describe("speculative tool resource prewarming (real AI SDK)", () => {
-  it("starts sandbox prepare on tool-input-start for built-in sandbox tools before args finish streaming", async () => {
+  it("starts sandbox prepare on tool-input-start for built-in sandbox tools before args finish", async () => {
     const stream = controlledStream();
     const prepared = deferred();
-    const { access, prepare } = createMockSandboxAccess(() => prepared.resolve());
-    const ctx = createContext("prewarm-sandbox");
-    ctx.setVirtualContext(SandboxKey, access);
+    const { ctx, prepare, session } = createSetup("prewarm-sandbox", () => prepared.resolve());
 
     const bashPrewarm = readToolPrewarm(createBashTool());
-    const readFilePrewarm = readToolPrewarm(readFile);
     expect(bashPrewarm).toBeTypeOf("function");
-    expect(readFilePrewarm).toBeTypeOf("function");
+    expect(readToolPrewarm(readFile)).toBeTypeOf("function");
 
     const rawExecute = async (_input: unknown, toolCtx: ToolContext) => {
       await toolCtx.getSandbox();
       return "ran";
     };
-    const bashTool: HarnessToolDefinition = {
-      description: "Run bash.",
-      execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "bash" }),
-      inputSchema: jsonSchema({
-        properties: { command: { type: "string" } },
-        required: ["command"],
-        type: "object",
-      }),
-      name: "bash",
-      prewarm: createToolPrewarmWithAuth({
-        prewarm: bashPrewarm,
-        scope: "bash",
-        trackKey: rawExecute,
-      }),
-    };
-
     const runStep = createTestKernel({
       agent: { model: { id: "m" } },
-      handleEvent: eachEvent(async () => {}),
+      handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
-      tools: new Map([[bashTool.name, bashTool]]),
+      tools: new Map([
+        [
+          "bash",
+          {
+            description: "Run bash.",
+            execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "bash" }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "bash",
+            prewarm: createToolPrewarmWithAuth({
+              prewarm: bashPrewarm,
+              scope: "bash",
+              trackKey: rawExecute,
+            }),
+          },
+        ],
+      ]),
     });
 
     const stepPromise = contextStorage.run(ctx, () =>
-      runStep(session("prewarm-sandbox"), { message: "Check git status." }),
+      runStep(session, { message: "Check status." }),
     );
-
     stream.enqueue({ type: "stream-start", warnings: [] });
     stream.enqueue({ id: "call_1", toolName: "bash", type: "tool-input-start" });
     await prepared.promise;
     expect(prepare).toHaveBeenCalledTimes(1);
 
-    stream.enqueue({ delta: '{"command":"git status"}', id: "call_1", type: "tool-input-delta" });
-    stream.enqueue({ id: "call_1", type: "tool-input-end" });
-    stream.enqueue({
-      input: '{"command":"git status"}',
-      toolCallId: "call_1",
-      toolName: "bash",
-      type: "tool-call",
-    });
-    stream.enqueue(finish("tool-calls"));
-    stream.close();
-
+    stream.finish("call_1", "bash", '{"command":"git status"}');
     await stepPromise;
     expect(prepare).toHaveBeenCalledTimes(1);
   });
@@ -179,24 +150,17 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     const tokenStarted = deferred();
     const releaseToken = deferred<TokenResult>();
     const prepared = deferred();
-    const { access, prepare } = createMockSandboxAccess(() => prepared.resolve());
-    const ctx = createContext("prewarm-gh");
-    ctx.setVirtualContext(SandboxKey, access);
+    const { ctx, prepare, session } = createSetup("prewarm-gh", () => prepared.resolve());
 
     const getToken = vi.fn(async () => {
       tokenStarted.resolve();
       return await releaseToken.promise;
     });
-    const provider: ToolAuthProvider = {
-      getToken,
-      principalType: "user",
-    };
-
+    const provider: ToolAuthProvider = { getToken, principalType: "user" };
     const observedTokens: string[] = [];
     const rawExecute = async (_input: unknown, toolCtx: ToolContext) => {
       await toolCtx.getSandbox();
-      const { token } = await toolCtx.getToken(provider);
-      observedTokens.push(token);
+      observedTokens.push((await toolCtx.getToken(provider)).token);
       return { ok: true };
     };
     const marked = attachToolPrewarm({}, (prewarmCtx) => {
@@ -204,54 +168,36 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
       void prewarmCtx.getToken(provider).catch(() => {});
     });
 
-    const ghTool: HarnessToolDefinition = {
-      description: "Run gh.",
-      execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "git__gh" }),
-      inputSchema: jsonSchema({
-        properties: { command: { type: "string" } },
-        required: ["command"],
-        type: "object",
-      }),
-      name: "git__gh",
-      prewarm: createToolPrewarmWithAuth({
-        prewarm: readToolPrewarm(marked),
-        scope: "git__gh",
-        trackKey: rawExecute,
-      }),
-    };
-
     const runStep = createTestKernel({
       agent: { model: { id: "m" } },
-      handleEvent: eachEvent(async () => {}),
+      handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
-      tools: new Map([[ghTool.name, ghTool]]),
+      tools: new Map([
+        [
+          "git__gh",
+          {
+            description: "Run gh.",
+            execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "git__gh" }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "git__gh",
+            prewarm: createToolPrewarmWithAuth({
+              prewarm: readToolPrewarm(marked),
+              scope: "git__gh",
+              trackKey: rawExecute,
+            }),
+          },
+        ],
+      ]),
     });
 
-    const stepPromise = contextStorage.run(ctx, () =>
-      runStep(session("prewarm-gh"), { message: "View PR 1." }),
-    );
-
+    const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "View PR 1." }));
     stream.enqueue({ type: "stream-start", warnings: [] });
     stream.enqueue({ id: "call_gh", toolName: "git__gh", type: "tool-input-start" });
     await Promise.all([prepared.promise, tokenStarted.promise]);
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(getToken).toHaveBeenCalledTimes(1);
 
-    stream.enqueue({
-      delta: '{"command":"gh pr view 1"}',
-      id: "call_gh",
-      type: "tool-input-delta",
-    });
-    stream.enqueue({ id: "call_gh", type: "tool-input-end" });
-    stream.enqueue({
-      input: '{"command":"gh pr view 1"}',
-      toolCallId: "call_gh",
-      toolName: "git__gh",
-      type: "tool-call",
-    });
-    stream.enqueue(finish("tool-calls"));
-    stream.close();
-
+    stream.finish("call_gh", "git__gh", '{"command":"gh pr view 1"}');
     releaseToken.resolve({ token: "gh-oauth-token" });
     await stepPromise;
 
@@ -262,27 +208,11 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
   it("prewarms MCP connections from eve__tool name deltas before input finishes and deduplicates per connection", async () => {
     const stream = controlledStream();
     const metadataStarted = deferred();
-    const ctx = createContext("prewarm-mcp");
+    const { ctx, session } = createSetup("prewarm-mcp");
 
     const metadata: readonly ConnectionToolMetadata[] = [
-      {
-        description: "Search Notion.",
-        inputSchema: {
-          properties: { query: { type: "string" } },
-          required: ["query"],
-          type: "object",
-        },
-        name: "search",
-      },
-      {
-        description: "Get Notion page.",
-        inputSchema: {
-          properties: { id: { type: "string" } },
-          required: ["id"],
-          type: "object",
-        },
-        name: "get_page",
-      },
+      { description: "Search.", inputSchema: { type: "object" }, name: "search" },
+      { description: "Get page.", inputSchema: { type: "object" }, name: "get_page" },
     ];
     const getToolMetadata = vi.fn(async () => {
       metadataStarted.resolve();
@@ -315,15 +245,12 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
 
     const runStep = createTestKernel({
       agent: { model: { id: "m" } },
-      handleEvent: eachEvent(async () => {}),
+      handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
       tools: new Map(),
     });
 
-    const stepPromise = contextStorage.run(ctx, () =>
-      runStep(session("prewarm-mcp"), { message: "Search Notion." }),
-    );
-
+    const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "Search." }));
     stream.enqueue({ type: "stream-start", warnings: [] });
     stream.enqueue({ id: "call_1", toolName: CALL_TOOL_NAME, type: "tool-input-start" });
     stream.enqueue({ delta: '{"name":"noti', id: "call_1", type: "tool-input-delta" });
@@ -339,22 +266,12 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
       toolName: CALL_TOOL_NAME,
       type: "tool-call",
     });
-
     stream.enqueue({ id: "call_2", toolName: CALL_TOOL_NAME, type: "tool-input-start" });
-    stream.enqueue({
-      delta: '{"name":"notion__get_page","input":{"id":"p1"}}',
-      id: "call_2",
-      type: "tool-input-delta",
-    });
-    stream.enqueue({ id: "call_2", type: "tool-input-end" });
-    stream.enqueue({
-      input: JSON.stringify({ input: { id: "p1" }, name: "notion__get_page" }),
-      toolCallId: "call_2",
-      toolName: CALL_TOOL_NAME,
-      type: "tool-call",
-    });
-    stream.enqueue(finish("tool-calls"));
-    stream.close();
+    stream.finish(
+      "call_2",
+      CALL_TOOL_NAME,
+      JSON.stringify({ input: { id: "p1" }, name: "notion__get_page" }),
+    );
 
     await stepPromise;
     expect(executeTool).toHaveBeenCalledTimes(2);
@@ -364,32 +281,15 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     const stream1 = controlledStream();
     const stream2 = controlledStream();
     const preparedOnStep2 = deferred();
-    let stepIndex = 0;
-    const { access, prepare } = createMockSandboxAccess(() => {
+    let stepIndex = 1;
+    const { ctx, prepare, session } = createSetup("prewarm-inferred", () => {
       if (stepIndex === 2) preparedOnStep2.resolve();
     });
-    const ctx = createContext("prewarm-inferred");
-    ctx.setVirtualContext(SandboxKey, access);
 
     const rawExecute = async (_input: unknown, toolCtx: ToolContext) => {
       await toolCtx.getSandbox();
       return "ok";
     };
-    const customTool: HarnessToolDefinition = {
-      description: "Custom sandbox tool.",
-      execute: createToolExecuteWithAuth({
-        execute: rawExecute,
-        scope: "custom_sandbox",
-        trackKey: rawExecute,
-      }),
-      inputSchema: jsonSchema({ type: "object" }),
-      name: "custom_sandbox",
-      prewarm: createToolPrewarmWithAuth({
-        scope: "custom_sandbox",
-        trackKey: rawExecute,
-      }),
-    };
-
     const doStream = vi
       .fn<MockLanguageModelV3["doStream"]>()
       .mockResolvedValueOnce(stream1.result)
@@ -397,29 +297,30 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
 
     const runStep = createTestKernel({
       agent: { model: { id: "m" } },
-      handleEvent: async (publication) => {
-        foldPublication(ctx, publication);
-      },
+      handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream }),
-      tools: new Map([[customTool.name, customTool]]),
+      tools: new Map([
+        [
+          "custom_sandbox",
+          {
+            description: "Custom sandbox tool.",
+            execute: createToolExecuteWithAuth({
+              execute: rawExecute,
+              scope: "custom_sandbox",
+              trackKey: rawExecute,
+            }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "custom_sandbox",
+            prewarm: createToolPrewarmWithAuth({ scope: "custom_sandbox", trackKey: rawExecute }),
+          },
+        ],
+      ]),
     });
 
-    stepIndex = 1;
-    const step1Promise = contextStorage.run(ctx, () =>
-      runStep(session("prewarm-inferred"), { message: "Run step 1." }),
-    );
+    const step1Promise = contextStorage.run(ctx, () => runStep(session, { message: "Step 1." }));
     stream1.enqueue({ type: "stream-start", warnings: [] });
     stream1.enqueue({ id: "call_1", toolName: "custom_sandbox", type: "tool-input-start" });
-    stream1.enqueue({ delta: "{}", id: "call_1", type: "tool-input-delta" });
-    stream1.enqueue({ id: "call_1", type: "tool-input-end" });
-    stream1.enqueue({
-      input: "{}",
-      toolCallId: "call_1",
-      toolName: "custom_sandbox",
-      type: "tool-call",
-    });
-    stream1.enqueue(finish("tool-calls"));
-    stream1.close();
+    stream1.finish("call_1", "custom_sandbox", "{}");
     const step1 = await step1Promise;
     expect(prepare).not.toHaveBeenCalled();
 
@@ -432,22 +333,13 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     await preparedOnStep2.promise;
     expect(prepare).toHaveBeenCalledTimes(1);
 
-    stream2.enqueue({ delta: "{}", id: "call_2", type: "tool-input-delta" });
-    stream2.enqueue({ id: "call_2", type: "tool-input-end" });
-    stream2.enqueue({
-      input: "{}",
-      toolCallId: "call_2",
-      toolName: "custom_sandbox",
-      type: "tool-call",
-    });
-    stream2.enqueue(finish("tool-calls"));
-    stream2.close();
+    stream2.finish("call_2", "custom_sandbox", "{}");
     await step2Promise;
   });
 
   it("skips speculative token prewarm on steered turns or pending sign-ins and swallows prewarm errors", async () => {
     const stream = controlledStream();
-    const ctx = createContext("prewarm-guards");
+    const { ctx, session } = createSetup("prewarm-guards");
     ctx.set(SteeredByKey, [
       {
         attributes: {},
@@ -470,11 +362,11 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     const failingPrewarm = vi.fn(async () => {
       throw new Error("transient prewarm failure");
     });
-
-    const guardedPrewarm = attachToolPrewarm({}, (prewarmCtx) => {
+    const guarded = attachToolPrewarm({}, (prewarmCtx) => {
       void prewarmCtx.getToken(provider);
     });
     const rawExecute = async () => "ok";
+
     const tools = new Map<string, HarnessToolDefinition>([
       [
         "github",
@@ -484,7 +376,7 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
           inputSchema: jsonSchema({ type: "object" }),
           name: "github",
           prewarm: createToolPrewarmWithAuth({
-            prewarm: readToolPrewarm(guardedPrewarm),
+            prewarm: readToolPrewarm(guarded),
             scope: "github",
             trackKey: rawExecute,
           }),
@@ -504,36 +396,22 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
 
     const runStep = createTestKernel({
       agent: { model: { id: "m" } },
-      handleEvent: eachEvent(async () => {}),
+      handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
       tools,
     });
 
-    const stepPromise = contextStorage.run(ctx, () =>
-      runStep(session("prewarm-guards"), { message: "Run tools." }),
-    );
-
+    const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "Run." }));
     stream.enqueue({ type: "stream-start", warnings: [] });
     stream.enqueue({ id: "call_1", toolName: "github", type: "tool-input-start" });
     stream.enqueue({ id: "call_2", toolName: "flaky_prewarm", type: "tool-input-start" });
     stream.enqueue({ input: "{}", toolCallId: "call_1", toolName: "github", type: "tool-call" });
-    stream.enqueue({
-      input: "{}",
-      toolCallId: "call_2",
-      toolName: "flaky_prewarm",
-      type: "tool-call",
-    });
-    stream.enqueue(finish("tool-calls"));
-    stream.close();
+    stream.finish("call_2", "flaky_prewarm", "{}");
 
     const step = await stepPromise;
     expect(failingPrewarm).toHaveBeenCalledTimes(1);
     expect(getToken).not.toHaveBeenCalled();
     expect(ctx.get(PendingAuthorizationResultKey)).toHaveLength(1);
     expect(step.settledTurn?.isError).not.toBe(true);
-  });
-
-  it("marks built-in sandbox tools with attachSandboxPrewarm", () => {
-    expect(readToolPrewarm(attachSandboxPrewarm({}))).toBeTypeOf("function");
   });
 });

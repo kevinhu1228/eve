@@ -113,12 +113,20 @@ export class McpConnectionClient implements ConnectionClient {
       return this.#clientPromise;
     }
 
-    this.#clientPromise = this.#createClient();
+    const pending = this.#createClient();
+    this.#clientPromise = pending;
     try {
-      this.#client = await this.#clientPromise;
-      return this.#client;
+      const client = await pending;
+      if (this.#clientPromise !== pending) {
+        await client.close().catch(() => {});
+        throw new Error(
+          `Connection "${this.#connection.connectionName}" was closed while connecting.`,
+        );
+      }
+      this.#client = client;
+      return client;
     } catch (error) {
-      this.#clientPromise = undefined;
+      if (this.#clientPromise === pending) this.#clientPromise = undefined;
       throw error;
     }
   }

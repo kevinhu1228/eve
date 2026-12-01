@@ -3,7 +3,6 @@ import { toolOutput, type ToolModelOutput } from "#tools/model-output.js";
 import { toolLabel } from "#tools/tool-label.js";
 import { defineTool, type ToolDefinition } from "#tools/definition.js";
 import { defineJsonSchema } from "#tools/schema.js";
-import { attachSandboxPrewarm } from "#tools/prewarm.js";
 
 /** Input to the provided `glob` tool: the pattern to match, where to search, and a result limit. */
 export interface GlobToolInput {
@@ -68,26 +67,24 @@ export const GLOB_OUTPUT_SCHEMA = defineJsonSchema<GlobToolOutput>({
 /**
  * Framework-owned executor that delegates to the default sandbox.
  */
-export const glob: ToolDefinition<GlobToolInput, GlobToolOutput> = attachSandboxPrewarm(
-  frameworkTool(
-    defineTool({
-      label: { start: (input) => toolLabel("Find", input.pattern) },
-      description: [
-        "Fast file pattern matching tool that works with any codebase size.",
-        "",
-        "Usage:",
-        '- Supports glob patterns like "**/*.js" or "src/**/*.ts".',
-        "- Returns matching file paths.",
-        "- Call this tool in parallel when you know there are multiple patterns to search for.",
-      ].join("\n"),
-      async execute(input, ctx) {
-        return await executeGlobOnSandbox(await ctx.getSandbox(), input as GlobInput);
-      },
-      inputSchema: GLOB_INPUT_SCHEMA,
-      outputSchema: GLOB_OUTPUT_SCHEMA,
-      toModelOutput: globModelOutput,
-    }),
-  ),
+export const glob: ToolDefinition<GlobToolInput, GlobToolOutput> = frameworkTool(
+  defineTool({
+    label: { start: (input) => toolLabel("Find", input.pattern) },
+    description: [
+      "Fast file pattern matching tool that works with any codebase size.",
+      "",
+      "Usage:",
+      '- Supports glob patterns like "**/*.js" or "src/**/*.ts".',
+      "- Returns matching file paths.",
+      "- Call this tool in parallel when you know there are multiple patterns to search for.",
+    ].join("\n"),
+    async execute(input, ctx) {
+      return await executeGlobOnSandbox(await ctx.getSandbox(), input as GlobInput);
+    },
+    inputSchema: GLOB_INPUT_SCHEMA,
+    outputSchema: GLOB_OUTPUT_SCHEMA,
+    toModelOutput: globModelOutput,
+  }),
 );
 
 const GLOB_OUTPUT_KEYS = new Set(["content", "count", "path", "truncated"]);
@@ -112,5 +109,7 @@ function isGlobResult(output: unknown): output is GlobToolOutput {
   );
 }
 
+sandboxPrewarm(glob);
+
 export default glob;
-import { frameworkTool } from "./framework-tool.js";
+import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";

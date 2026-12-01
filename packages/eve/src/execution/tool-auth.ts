@@ -10,7 +10,7 @@ import type {
   ToolContext,
   ToolExecuteOptions,
 } from "#tools/definition.js";
-import type { ToolPrewarmFn } from "#tools/prewarm.js";
+import type { ToolPrewarmFn } from "#tools/provided/framework-tool.js";
 import {
   createAuthorizationContext,
   createPrewarmTokenResolver,

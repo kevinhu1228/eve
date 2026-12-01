@@ -72,59 +72,57 @@ const EDIT_FILE_OUTPUT_SCHEMA = defineJsonSchema<EditFileToolOutput>({
 /**
  * Framework-owned executor that edits files in the default sandbox.
  */
-export const editFile: ToolDefinition<EditFileToolInput, EditFileToolOutput> = sandboxPrewarm(
-  frameworkTool(
-    defineTool({
-      label: {
-        start: (input: EditFileToolInput) =>
-          typeof input.path === "string" ? `Edit ${input.path}` : "Edit",
-      },
-      description:
-        "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. Make all changes to one file in a single call, and merge changes to the same block or nearby lines into one edit. Do not include large unchanged regions just to connect distant changes.",
-      inputSchema: EDIT_FILE_INPUT_SCHEMA,
-      outputSchema: EDIT_FILE_OUTPUT_SCHEMA,
-      async execute(input, ctx): Promise<EditFileToolOutput> {
-        const { path, edits } = input;
-        if (!Array.isArray(edits) || edits.length === 0) {
-          throw new Error(
-            "Edit tool input is invalid. edits must contain at least one replacement.",
-          );
+export const editFile: ToolDefinition<EditFileToolInput, EditFileToolOutput> = frameworkTool(
+  defineTool({
+    label: {
+      start: (input: EditFileToolInput) =>
+        typeof input.path === "string" ? `Edit ${input.path}` : "Edit",
+    },
+    description:
+      "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. Make all changes to one file in a single call, and merge changes to the same block or nearby lines into one edit. Do not include large unchanged regions just to connect distant changes.",
+    inputSchema: EDIT_FILE_INPUT_SCHEMA,
+    outputSchema: EDIT_FILE_OUTPUT_SCHEMA,
+    async execute(input, ctx): Promise<EditFileToolOutput> {
+      const { path, edits } = input;
+      if (!Array.isArray(edits) || edits.length === 0) {
+        throw new Error("Edit tool input is invalid. edits must contain at least one replacement.");
+      }
+      const sandbox = await ctx.getSandbox();
+      const absolutePath = await resolveEditPath(sandbox, path);
+      const throwIfAborted = (): void => {
+        if (ctx.abortSignal.aborted) throw new Error("Operation aborted");
+      };
+
+      return await withFileMutationQueue(`${ctx.session.id}\0${absolutePath}`, async () => {
+        throwIfAborted();
+        const [buffer, mode] = await Promise.all([
+          sandbox.readBinaryFile({ path: absolutePath }),
+          readFileMode(sandbox, absolutePath),
+        ]);
+        throwIfAborted();
+        if (buffer === null) {
+          throw new Error(`Could not edit file: ${path}. Error code: ENOENT.`);
         }
-        const sandbox = await ctx.getSandbox();
-        const absolutePath = await resolveEditPath(sandbox, path);
-        const throwIfAborted = (): void => {
-          if (ctx.abortSignal.aborted) throw new Error("Operation aborted");
-        };
 
-        return await withFileMutationQueue(`${ctx.session.id}\0${absolutePath}`, async () => {
-          throwIfAborted();
-          const [buffer, mode] = await Promise.all([
-            sandbox.readBinaryFile({ path: absolutePath }),
-            readFileMode(sandbox, absolutePath),
-          ]);
-          throwIfAborted();
-          if (buffer === null) {
-            throw new Error(`Could not edit file: ${path}. Error code: ENOENT.`);
-          }
+        const { bom, text: content } = splitBom(decodeUtf8(buffer, path));
+        const originalEnding = detectLineEnding(content);
+        const newContent = applyEditsToNormalizedContent(normalizeToLF(content), edits, path);
+        throwIfAborted();
 
-          const { bom, text: content } = splitBom(decodeUtf8(buffer, path));
-          const originalEnding = detectLineEnding(content);
-          const newContent = applyEditsToNormalizedContent(normalizeToLF(content), edits, path);
-          throwIfAborted();
-
-          const written = restoreLineEndings(newContent, originalEnding);
-          await sandbox.writeTextFile({ path: absolutePath, content: bom + written });
-          if (mode !== undefined && mode !== DEFAULT_FILE_MODE) {
-            await restoreFileMode(sandbox, absolutePath, mode);
-          }
-          return { path, replacements: edits.length };
-        });
-      },
-      toModelOutput: (output: EditFileToolOutput) =>
-        toolOutput.text(`Successfully replaced ${output.replacements} block(s) in ${output.path}.`),
-    }),
-  ),
+        const written = restoreLineEndings(newContent, originalEnding);
+        await sandbox.writeTextFile({ path: absolutePath, content: bom + written });
+        if (mode !== undefined && mode !== DEFAULT_FILE_MODE) {
+          await restoreFileMode(sandbox, absolutePath, mode);
+        }
+        return { path, replacements: edits.length };
+      });
+    },
+    toModelOutput: (output: EditFileToolOutput) =>
+      toolOutput.text(`Successfully replaced ${output.replacements} block(s) in ${output.path}.`),
+  }),
 );
+
+sandboxPrewarm(editFile);
 
 export default editFile;
 

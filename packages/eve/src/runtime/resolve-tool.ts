@@ -6,6 +6,7 @@ import {
   isPromotesToTask,
   markInteractionOnly,
   markPromotesToTask,
+  readToolPrewarm,
 } from "#tools/provided/framework-tool.js";
 import type { CompiledModuleMap } from "#compiler/module-map.js";
 import { expectFunction, expectObjectRecord } from "#internal/authored-module.js";
@@ -17,7 +18,6 @@ import { loadResolvedModuleExport, ResolveAgentError } from "#runtime/resolve-he
 import type { ResolvedToolDefinition } from "#runtime/types.js";
 import type { AgentSourceOwner } from "#compiler/source-graph.js";
 import { createWorkflowProgramExecuteInput } from "#tools/workflow-program-input.js";
-import { readToolPrewarm } from "#tools/prewarm.js";
 
 export async function resolveToolDefinition(
   definition: CompiledToolDefinition,

@@ -8,7 +8,6 @@ import { SandboxKey } from "#context/keys.js";
 import { resolveAbsoluteFilePath } from "#execution/sandbox/require-sandbox.js";
 import { toolOutput, toolOutputPart } from "#tools/model-output.js";
 import { defineJsonSchema, prepareJsonSchema } from "#tools/schema.js";
-import { attachSandboxPrewarm } from "#tools/prewarm.js";
 
 import { prepareFilePathAlias } from "./file-path-alias.js";
 
@@ -99,48 +98,45 @@ export const READ_FILE_OUTPUT_SCHEMA = defineJsonSchema<ReadFileToolOutput>({
 /**
  * Framework-owned executor that delegates to the default sandbox.
  */
-export const readFile: ToolDefinition<ReadFileToolInput, ReadFileToolOutput> = attachSandboxPrewarm(
-  frameworkTool(
-    defineTool({
-      label: { start: (input) => toolLabel("Read", input.filePath) },
-      description: [
-        "Read the contents of a file. Supports text files, images (PNG, JPEG, GIF, WebP), and PDFs, including `Attached file <path>` references. Images and PDFs are sent as attachments.",
-        "Text is returned with a `<line>: ` prefix on each line; the prefix is not part of the file. Output stops at `limit` lines or 50 KB, whichever is hit first. Use `offset` and `limit` for large files, in large windows rather than tiny slices. When you need the full file, continue with `offset` until complete.",
-      ].join("\n"),
-      async execute(input, ctx) {
-        return await executeReadFileOnSandbox(await ctx.getSandbox(), input as ReadFileInput);
-      },
-      inputSchema: READ_FILE_INPUT_SCHEMA,
-      outputSchema: READ_FILE_OUTPUT_SCHEMA,
-      async toModelOutput(output) {
-        if (!isReadFileResult(output)) {
-          return typeof output === "string" ? toolOutput.text(output) : toolOutput.json(output);
-        }
-        if (output.file === undefined) return toolOutput.text(formatReadFileModelOutput(output));
-        const sandbox = await contextStorage.getStore()?.get(SandboxKey)?.get();
-        const bytes =
-          sandbox === undefined || sandbox === null
-            ? null
-            : await sandbox.readBinaryFile({
-                path: await resolveAbsoluteFilePath(sandbox, output.path),
-              });
-        if (bytes === null)
-          return toolOutput.text(`${output.content} The file could not be loaded.`);
-        if (bytes.byteLength !== output.file.size) {
-          return toolOutput.text(
-            `${output.content} The file changed after it was read; read it again.`,
-          );
-        }
-        return toolOutput.content([
-          toolOutputPart.text(output.content),
-          toolOutputPart.file(Buffer.from(bytes).toString("base64"), {
-            filename: basename(output.path),
-            mediaType: output.file.mediaType,
-          }),
-        ]);
-      },
-    }),
-  ),
+export const readFile: ToolDefinition<ReadFileToolInput, ReadFileToolOutput> = frameworkTool(
+  defineTool({
+    label: { start: (input) => toolLabel("Read", input.filePath) },
+    description: [
+      "Read the contents of a file. Supports text files, images (PNG, JPEG, GIF, WebP), and PDFs, including `Attached file <path>` references. Images and PDFs are sent as attachments.",
+      "Text is returned with a `<line>: ` prefix on each line; the prefix is not part of the file. Output stops at `limit` lines or 50 KB, whichever is hit first. Use `offset` and `limit` for large files, in large windows rather than tiny slices. When you need the full file, continue with `offset` until complete.",
+    ].join("\n"),
+    async execute(input, ctx) {
+      return await executeReadFileOnSandbox(await ctx.getSandbox(), input as ReadFileInput);
+    },
+    inputSchema: READ_FILE_INPUT_SCHEMA,
+    outputSchema: READ_FILE_OUTPUT_SCHEMA,
+    async toModelOutput(output) {
+      if (!isReadFileResult(output)) {
+        return typeof output === "string" ? toolOutput.text(output) : toolOutput.json(output);
+      }
+      if (output.file === undefined) return toolOutput.text(formatReadFileModelOutput(output));
+      const sandbox = await contextStorage.getStore()?.get(SandboxKey)?.get();
+      const bytes =
+        sandbox === undefined || sandbox === null
+          ? null
+          : await sandbox.readBinaryFile({
+              path: await resolveAbsoluteFilePath(sandbox, output.path),
+            });
+      if (bytes === null) return toolOutput.text(`${output.content} The file could not be loaded.`);
+      if (bytes.byteLength !== output.file.size) {
+        return toolOutput.text(
+          `${output.content} The file changed after it was read; read it again.`,
+        );
+      }
+      return toolOutput.content([
+        toolOutputPart.text(output.content),
+        toolOutputPart.file(Buffer.from(bytes).toString("base64"), {
+          filename: basename(output.path),
+          mediaType: output.file.mediaType,
+        }),
+      ]);
+    },
+  }),
 );
 
 const READ_FILE_OUTPUT_KEYS = new Set([
@@ -173,5 +169,7 @@ function formatReadFileModelOutput(output: ReadFileToolOutput): string {
   return `${output.content}\n[Truncated: showing through line ${shownEnd} of ${output.totalLines}.${continuation}]`;
 }
 
+sandboxPrewarm(readFile);
+
 export default readFile;
-import { frameworkTool } from "./framework-tool.js";
+import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";

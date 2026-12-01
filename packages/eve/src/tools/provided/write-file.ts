@@ -3,7 +3,6 @@ import { toolOutput, type ToolModelOutput } from "#tools/model-output.js";
 import { toolLabel } from "#tools/tool-label.js";
 import { defineTool, type ToolDefinition } from "#tools/definition.js";
 import { defineJsonSchema, prepareJsonSchema } from "#tools/schema.js";
-import { attachSandboxPrewarm } from "#tools/prewarm.js";
 
 import { prepareFilePathAlias } from "./file-path-alias.js";
 
@@ -57,24 +56,21 @@ export const WRITE_FILE_OUTPUT_SCHEMA = defineJsonSchema<WriteFileToolOutput>({
 /**
  * Framework-owned executor that delegates to the default sandbox.
  */
-export const writeFile: ToolDefinition<WriteFileToolInput, WriteFileToolOutput> =
-  attachSandboxPrewarm(
-    frameworkTool(
-      defineTool({
-        label: { start: (input) => toolLabel("Write", input.filePath) },
-        description: [
-          "Write a file to the local filesystem, creating missing parent directories and overwriting any existing file at the path.",
-          "Prefer `edit_file` for targeted changes to existing files.",
-        ].join("\n"),
-        async execute(input, ctx) {
-          return await executeWriteFileOnSandbox(await ctx.getSandbox(), input as WriteFileInput);
-        },
-        inputSchema: WRITE_FILE_INPUT_SCHEMA,
-        outputSchema: WRITE_FILE_OUTPUT_SCHEMA,
-        toModelOutput: writeFileModelOutput,
-      }),
-    ),
-  );
+export const writeFile: ToolDefinition<WriteFileToolInput, WriteFileToolOutput> = frameworkTool(
+  defineTool({
+    label: { start: (input) => toolLabel("Write", input.filePath) },
+    description: [
+      "Write a file to the local filesystem, creating missing parent directories and overwriting any existing file at the path.",
+      "Prefer `edit_file` for targeted changes to existing files.",
+    ].join("\n"),
+    async execute(input, ctx) {
+      return await executeWriteFileOnSandbox(await ctx.getSandbox(), input as WriteFileInput);
+    },
+    inputSchema: WRITE_FILE_INPUT_SCHEMA,
+    outputSchema: WRITE_FILE_OUTPUT_SCHEMA,
+    toModelOutput: writeFileModelOutput,
+  }),
+);
 
 const WRITE_FILE_OUTPUT_KEYS = new Set(["existed", "path"]);
 
@@ -96,5 +92,7 @@ function isWriteFileResult(output: unknown): output is WriteFileToolOutput {
   );
 }
 
+sandboxPrewarm(writeFile);
+
 export default writeFile;
-import { frameworkTool } from "./framework-tool.js";
+import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";

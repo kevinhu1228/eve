@@ -127,7 +127,7 @@ export type ResolvedToolDefinition = Readonly<
     readonly label?: import("#tools/definition.js").InternalToolLabelDefinition | false;
     readonly outputSchema?: ToolSchema;
     readonly approval?: Approval;
-    readonly prewarm?: import("#tools/prewarm.js").ToolPrewarmFn;
+    readonly prewarm?: import("#tools/provided/framework-tool.js").ToolPrewarmFn;
     readonly toModelOutput?: (
       output: unknown,
       ctx: ToolModelOutputContext,
