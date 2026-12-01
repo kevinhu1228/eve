@@ -731,53 +731,65 @@ export function createEagerInlineCalls(input: {
         return { calls: [], hasSignIn: false };
       }
       const settled = await Promise.allSettled(remaining.map((entry) => entry.promise));
+      const promoted = settled.flatMap((result) =>
+        result.status === "fulfilled" &&
+        result.value.kind === "executed" &&
+        result.value.outcome.promoted !== undefined
+          ? [result.value.outcome.promoted]
+          : [],
+      );
       const calls: SettledEagerCall[] = [];
       let hasSignIn = false;
-      for (let i = 0; i < remaining.length; i++) {
-        const entry = remaining[i]!;
-        const result = settled[i]!;
-        if (result.status === "rejected") {
-          throwIfSessionStreamDead(result.reason);
-          throwIfTurnAborted(input.abortSignal);
-          if (!entry.started) continue;
-          const failed = failedCall({
-            callId: entry.call.toolCallId,
-            message: toError(result.reason),
-            toolName: entry.call.toolName,
-          });
-          await fallbackPublish(settleCall(failed.result));
-          calls.push({
-            call: entry.call,
-            outcome: { settled: [{ part: failed.part }], toolResults: [] },
-            sequence: entry.sequence,
-          });
-          continue;
+      try {
+        for (let i = 0; i < remaining.length; i++) {
+          const entry = remaining[i]!;
+          const result = settled[i]!;
+          if (result.status === "rejected") {
+            throwIfSessionStreamDead(result.reason);
+            throwIfTurnAborted(input.abortSignal);
+            if (!entry.started) continue;
+            const failed = failedCall({
+              callId: entry.call.toolCallId,
+              message: toError(result.reason),
+              toolName: entry.call.toolName,
+            });
+            await fallbackPublish(settleCall(failed.result));
+            calls.push({
+              call: entry.call,
+              outcome: { settled: [{ part: failed.part }], toolResults: [] },
+              sequence: entry.sequence,
+            });
+            continue;
+          }
+          const resolution = result.value;
+          if (resolution.kind === "executed") {
+            if (resolution.outcome.signIn !== undefined) hasSignIn = true;
+            calls.push({
+              call: entry.call,
+              outcome: resolution.outcome,
+              sequence: entry.sequence,
+            });
+          } else if (resolution.kind === "error" && entry.started) {
+            throwIfSessionStreamDead(resolution.error);
+            throwIfTurnAborted(input.abortSignal);
+            const failed = failedCall({
+              callId: entry.call.toolCallId,
+              message: toError(resolution.error),
+              toolName: entry.call.toolName,
+            });
+            await fallbackPublish(settleCall(failed.result));
+            calls.push({
+              call: entry.call,
+              outcome: { settled: [{ part: failed.part }], toolResults: [] },
+              sequence: entry.sequence,
+            });
+          }
         }
-        const resolution = result.value;
-        if (resolution.kind === "executed") {
-          if (resolution.outcome.signIn !== undefined) hasSignIn = true;
-          calls.push({
-            call: entry.call,
-            outcome: resolution.outcome,
-            sequence: entry.sequence,
-          });
-        } else if (resolution.kind === "error" && entry.started) {
-          throwIfSessionStreamDead(resolution.error);
-          throwIfTurnAborted(input.abortSignal);
-          const failed = failedCall({
-            callId: entry.call.toolCallId,
-            message: toError(resolution.error),
-            toolName: entry.call.toolName,
-          });
-          await fallbackPublish(settleCall(failed.result));
-          calls.push({
-            call: entry.call,
-            outcome: { settled: [{ part: failed.part }], toolResults: [] },
-            sequence: entry.sequence,
-          });
-        }
+        return { calls, hasSignIn };
+      } catch (error) {
+        if (promoted.length > 0) await cancelPromotedTasks(promoted);
+        throw error;
       }
-      return { calls, hasSignIn };
     },
 
     async abort(reason) {
