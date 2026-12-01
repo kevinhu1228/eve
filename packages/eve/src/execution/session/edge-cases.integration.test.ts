@@ -279,6 +279,7 @@ interface ToolSpec {
   readonly name: string;
   readonly approval?: boolean;
   readonly allowOtherResponders?: boolean;
+  readonly endsTurn?: boolean;
   readonly response?: ApprovalResponsePolicy;
   readonly inputSchema?: z.ZodType;
   readonly execute?: (input: unknown, ctx: ToolContext) => unknown;
@@ -364,6 +365,7 @@ async function withSession(
                       }
                     : undefined,
                 description: `Run ${tool.name}.`,
+                ...(tool.endsTurn === true && { endsTurn: true }),
                 execute: async (input, ctx) => {
                   ran.push(tool.name);
                   return tool.execute === undefined
@@ -1477,7 +1479,7 @@ describe("models that fail", () => {
     },
   );
 
-  it("abandons the calls a dropped response streamed, and the retry's calls run once", async () => {
+  it("carries completed eager calls from a dropped response into the retry without re-running them", async () => {
     let attempts = 0;
     const { events, ran } = await withSession(
       "edge-dropped-response",
@@ -1498,6 +1500,34 @@ describe("models that fail", () => {
     );
 
     expect(ran).toEqual(["weather"]);
+    expect(settlements(events)).toEqual(["call_first:completed"]);
+    expect(turnOutcomes(events)).toEqual(["turn_0:completed"]);
+    const calls = conversationOf(events)
+      .messages.flatMap((message) => message.parts)
+      .filter((part): part is EveToolPart => part.type === "tool");
+    expect(calls.map((part) => part.callId)).toEqual(["call_first"]);
+  });
+
+  it("abandons non-eager calls a dropped response streamed, and the retry's calls run once", async () => {
+    let attempts = 0;
+    const { events, ran } = await withSession(
+      "edge-dropped-non-eager-response",
+      {
+        message: "React to the update.",
+        model: scriptedModel(() => {
+          attempts += 1;
+          return attempts === 1
+            ? failingAfterCalls([{ toolName: "react", toolCallId: "call_first" }])
+            : [{ toolName: "react", toolCallId: "call_second" }];
+        }),
+        tools: [{ endsTurn: true, name: "react" }],
+      },
+      async (session) => {
+        await session.next("turn");
+      },
+    );
+
+    expect(ran).toEqual(["react"]);
     expect(settlements(events)).toEqual(["call_first:abandoned", "call_second:completed"]);
     expect(turnOutcomes(events)).toEqual(["turn_0:completed"]);
     const calls = conversationOf(events)
