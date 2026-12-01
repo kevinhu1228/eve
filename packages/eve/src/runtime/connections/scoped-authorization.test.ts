@@ -144,4 +144,51 @@ describe("resolveScopedToken single-flight", () => {
       expect(getToken).toHaveBeenCalledTimes(2);
     });
   });
+
+  it("does not re-cache an in-flight token that was evicted before resolving, and retries after failure", async () => {
+    let releaseStale!: (result: TokenResult) => void;
+    const stale = new Promise<TokenResult>((resolve) => {
+      releaseStale = resolve;
+    });
+    let rejectFailed!: (error: Error) => void;
+    const failed = new Promise<TokenResult>((_resolve, reject) => {
+      rejectFailed = reject;
+    });
+    const getToken = vi
+      .fn<AuthorizationDefinition["getToken"]>()
+      .mockReturnValueOnce(stale)
+      .mockReturnValueOnce(failed)
+      .mockResolvedValueOnce({ token: "fresh" });
+
+    const ctx = new ContextContainer();
+    ctx.set(AuthKey, {
+      attributes: {},
+      authenticator: "test",
+      issuer: "test",
+      principalId: "user-2",
+      principalType: "user",
+    });
+
+    const scoped = {
+      authorization: { getToken, principalType: "user" as const },
+      connection: { url: "https://api.example" },
+      scope: "github",
+    };
+
+    await contextStorage.run(ctx, async () => {
+      const stalePromise = resolveScopedToken(scoped);
+      await evictScopedToken(scoped);
+      releaseStale({ token: "stale" });
+      await expect(stalePromise).resolves.toEqual({ token: "stale" });
+
+      const joined1 = resolveScopedToken(scoped);
+      const joined2 = resolveScopedToken(scoped);
+      rejectFailed(new Error("transient OAuth error"));
+      await expect(joined1).rejects.toThrow("transient OAuth error");
+      await expect(joined2).rejects.toThrow("transient OAuth error");
+
+      await expect(resolveScopedToken(scoped)).resolves.toEqual({ token: "fresh" });
+      expect(getToken).toHaveBeenCalledTimes(3);
+    });
+  });
 });

@@ -538,7 +538,9 @@ export class ModelCaller {
       prewarmed.add(key);
       void Promise.resolve()
         .then(() => definition.prewarm!({ abortSignal: generation.signal }))
-        .catch(() => {});
+        .catch((error: unknown) => {
+          log.debug("tool prewarm failed", { error, toolName });
+        });
     };
     const publish: typeof step.publish = async (publication, published) => {
       this.acceptedOutput = true;

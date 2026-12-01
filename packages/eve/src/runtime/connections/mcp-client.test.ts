@@ -427,12 +427,14 @@ describe("McpConnectionClient", () => {
     );
 
     const mcpClient = new McpConnectionClient(makeConnection());
-    const connecting = mcpClient.connect();
+    const connecting1 = mcpClient.connect();
+    const connecting2 = mcpClient.connect();
     await started;
     await mcpClient.close();
     resolveClient(client);
 
-    await expect(connecting).rejects.toThrow(/closed while connecting/);
+    await expect(connecting1).rejects.toThrow(/closed while connecting/);
+    await expect(connecting2).rejects.toThrow(/closed while connecting/);
     expect(client.close).toHaveBeenCalledTimes(1);
   });
 });

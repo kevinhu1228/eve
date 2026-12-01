@@ -60,7 +60,8 @@ export function createToolPrewarmWithAuth(input: {
 }): (options: { readonly abortSignal: AbortSignal }) => Promise<void> {
   return async ({ abortSignal }) => {
     const getSandbox = async (): Promise<void> => {
-      contextStorage.getStore()?.get(SandboxKey)?.prepare();
+      if (abortSignal.aborted) return;
+      await contextStorage.getStore()?.get(SandboxKey)?.open();
     };
     if (input.prewarm !== undefined) {
       await input.prewarm({

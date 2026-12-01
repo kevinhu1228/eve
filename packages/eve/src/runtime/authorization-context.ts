@@ -1,3 +1,5 @@
+import { contextStorage } from "#context/container.js";
+import { SteeredByKey } from "#context/keys.js";
 import type { SessionAuthContext } from "#channel/types.js";
 import type { ToolAuthOptions, ToolAuthProvider } from "#tools/definition.js";
 import type { AuthorizationDefinition, TokenResult } from "#shared/connection-types.js";
@@ -66,12 +68,13 @@ export function createPrewarmTokenResolver(input: { readonly scope: string }) {
       scope: input.scope,
     });
     if (hasPendingAuthorizationResult(scoped.scope, scoped.instanceId)) return;
-    await withModelCall(async () => {
-      if (scoped.authorization.principalType === "user") {
-        holdCallerIdentity(scoped.scope, undefined, `tool "${input.scope}"`);
-      }
-      await resolveScopedToken(scoped);
-    });
+    if (
+      scoped.authorization.principalType === "user" &&
+      (contextStorage.getStore()?.get(SteeredByKey) ?? []).length > 0
+    ) {
+      return;
+    }
+    await withModelCall(() => resolveScopedToken(scoped));
   };
 }
 

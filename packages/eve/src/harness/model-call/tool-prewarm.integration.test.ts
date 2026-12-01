@@ -85,15 +85,19 @@ function createSetup(sessionId: string, onPrepare?: () => void) {
     sessionId,
     turn: { id: "turn_0", sequence: 0 },
   });
-  const prepare = vi.fn(() => onPrepare?.());
-  ctx.setVirtualContext(SandboxKey, { ...mockSandbox().access, prepare });
+  const mock = mockSandbox();
+  const open = vi.fn(async () => {
+    onPrepare?.();
+    return await mock.access.open();
+  });
+  ctx.setVirtualContext(SandboxKey, { ...mock.access, open });
   const session: HarnessSession = {
     compaction: {},
     continuationToken: `http:${sessionId}`,
     history: [],
     sessionId,
   };
-  return { ctx, prepare, session };
+  return { ctx, prepare: open, session };
 }
 
 describe("speculative tool resource prewarming (real AI SDK)", () => {
@@ -140,7 +144,16 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     await prepared.promise;
     expect(prepare).toHaveBeenCalledTimes(1);
 
-    stream.finish("call_1", "bash", '{"command":"git status"}');
+    stream.enqueue({ delta: '{"command":"git status"}', id: "call_1", type: "tool-input-delta" });
+    stream.enqueue({ id: "call_1", type: "tool-input-end" });
+    stream.enqueue({
+      input: '{"command":"git status"}',
+      toolCallId: "call_1",
+      toolName: "bash",
+      type: "tool-call",
+    });
+    stream.enqueue({ id: "call_2", toolName: "bash", type: "tool-input-start" });
+    stream.finish("call_2", "bash", '{"command":"git diff"}');
     await stepPromise;
     expect(prepare).toHaveBeenCalledTimes(1);
   });
@@ -337,81 +350,124 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     await step2Promise;
   });
 
-  it("skips speculative token prewarm on steered turns or pending sign-ins and swallows prewarm errors", async () => {
+  it.each([{ guard: "steered turn" as const }, { guard: "pending sign-in" as const }])(
+    "skips speculative token prewarm on $guard alone and swallows prewarm errors",
+    async ({ guard }) => {
+      const stream = controlledStream();
+      const { ctx, session } = createSetup(`prewarm-guard-${guard}`);
+      if (guard === "steered turn") {
+        ctx.set(SteeredByKey, [
+          {
+            attributes: {},
+            authenticator: "test",
+            issuer: "test",
+            principalId: "bob",
+            principalType: "user",
+          },
+        ]);
+      } else {
+        ctx.set(PendingAuthorizationResultKey, [
+          {
+            callback: { method: "GET", params: { code: "abc" } },
+            hookUrl: "https://agent.example/hook",
+            name: "github__inline_auth",
+          },
+        ]);
+      }
+
+      const getToken = vi.fn(async () => ({ token: "secret" }));
+      const provider: ToolAuthProvider = { getToken, principalType: "user" };
+      const failingPrewarm = vi.fn(async () => {
+        throw new Error("transient prewarm failure");
+      });
+      const guarded = attachToolPrewarm({}, (prewarmCtx) => {
+        void prewarmCtx.getToken(provider);
+      });
+      const rawExecute = async () => "ok";
+
+      const tools = new Map<string, HarnessToolDefinition>([
+        [
+          "github",
+          {
+            description: "GitHub tool.",
+            execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "github" }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "github",
+            prewarm: createToolPrewarmWithAuth({
+              prewarm: readToolPrewarm(guarded),
+              scope: "github",
+              trackKey: rawExecute,
+            }),
+          },
+        ],
+        [
+          "flaky_prewarm",
+          {
+            description: "Flaky prewarm tool.",
+            execute: async () => "still-succeeded",
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "flaky_prewarm",
+            prewarm: failingPrewarm,
+          },
+        ],
+      ]);
+
+      const runStep = createTestKernel({
+        agent: { model: { id: "m" } },
+        handleEvent: async (pub) => foldPublication(ctx, pub),
+        resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+        tools,
+      });
+
+      const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "Run." }));
+      stream.enqueue({ type: "stream-start", warnings: [] });
+      stream.enqueue({ id: "call_1", toolName: "github", type: "tool-input-start" });
+      stream.enqueue({ id: "call_2", toolName: "flaky_prewarm", type: "tool-input-start" });
+      stream.enqueue({ input: "{}", toolCallId: "call_1", toolName: "github", type: "tool-call" });
+      stream.finish("call_2", "flaky_prewarm", "{}");
+
+      const step = await stepPromise;
+      expect(failingPrewarm).toHaveBeenCalledTimes(1);
+      expect(getToken).not.toHaveBeenCalled();
+      if (guard === "pending sign-in") {
+        expect(ctx.get(PendingAuthorizationResultKey)).toHaveLength(1);
+      }
+      expect(step.settledTurn?.isError).not.toBe(true);
+    },
+  );
+
+  it("skips prewarm when the stream is already aborted", async () => {
     const stream = controlledStream();
-    const { ctx, session } = createSetup("prewarm-guards");
-    ctx.set(SteeredByKey, [
-      {
-        attributes: {},
-        authenticator: "test",
-        issuer: "test",
-        principalId: "bob",
-        principalType: "user",
-      },
-    ]);
-    ctx.set(PendingAuthorizationResultKey, [
-      {
-        callback: { method: "GET", params: { code: "abc" } },
-        hookUrl: "https://agent.example/hook",
-        name: "github__inline_auth",
-      },
-    ]);
-
-    const getToken = vi.fn(async () => ({ token: "secret" }));
-    const provider: ToolAuthProvider = { getToken, principalType: "user" };
-    const failingPrewarm = vi.fn(async () => {
-      throw new Error("transient prewarm failure");
-    });
-    const guarded = attachToolPrewarm({}, (prewarmCtx) => {
-      void prewarmCtx.getToken(provider);
-    });
-    const rawExecute = async () => "ok";
-
-    const tools = new Map<string, HarnessToolDefinition>([
-      [
-        "github",
-        {
-          description: "GitHub tool.",
-          execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "github" }),
-          inputSchema: jsonSchema({ type: "object" }),
-          name: "github",
-          prewarm: createToolPrewarmWithAuth({
-            prewarm: readToolPrewarm(guarded),
-            scope: "github",
-            trackKey: rawExecute,
-          }),
-        },
-      ],
-      [
-        "flaky_prewarm",
-        {
-          description: "Flaky prewarm tool.",
-          execute: async () => "still-succeeded",
-          inputSchema: jsonSchema({ type: "object" }),
-          name: "flaky_prewarm",
-          prewarm: failingPrewarm,
-        },
-      ],
-    ]);
+    const { ctx, session } = createSetup("prewarm-aborted");
+    const abortController = new AbortController();
+    const prewarm = vi.fn();
 
     const runStep = createTestKernel({
+      abortSignal: abortController.signal,
       agent: { model: { id: "m" } },
       handleEvent: async (pub) => foldPublication(ctx, pub),
       resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
-      tools,
+      tools: new Map([
+        [
+          "lookup",
+          {
+            description: "Lookup.",
+            execute: async () => "ok",
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "lookup",
+            prewarm,
+          },
+        ],
+      ]),
     });
 
+    abortController.abort();
     const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "Run." }));
     stream.enqueue({ type: "stream-start", warnings: [] });
-    stream.enqueue({ id: "call_1", toolName: "github", type: "tool-input-start" });
-    stream.enqueue({ id: "call_2", toolName: "flaky_prewarm", type: "tool-input-start" });
-    stream.enqueue({ input: "{}", toolCallId: "call_1", toolName: "github", type: "tool-call" });
-    stream.finish("call_2", "flaky_prewarm", "{}");
+    stream.enqueue({ id: "call_1", toolName: "lookup", type: "tool-input-start" });
+    stream.close();
 
-    const step = await stepPromise;
-    expect(failingPrewarm).toHaveBeenCalledTimes(1);
-    expect(getToken).not.toHaveBeenCalled();
-    expect(ctx.get(PendingAuthorizationResultKey)).toHaveLength(1);
-    expect(step.settledTurn?.isError).not.toBe(true);
+    await expect(stepPromise).rejects.toThrow();
+    expect(prewarm).not.toHaveBeenCalled();
   });
 });

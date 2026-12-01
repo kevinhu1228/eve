@@ -268,7 +268,9 @@ export async function resolveScopedToken(input: ScopedAuthorization): Promise<To
   const pending = Promise.resolve()
     .then(() => authorization.getToken({ connection, principal }))
     .then((result) => {
-      writeCachedToken(ctx, cacheScope, key, result);
+      if (inFlight.get(flightKey) === pending) {
+        writeCachedToken(ctx, cacheScope, key, result);
+      }
       return result;
     });
   inFlight.set(flightKey, pending);
