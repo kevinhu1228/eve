@@ -1097,4 +1097,148 @@ describe("eager inline tool execution with carried-forward history (real AI SDK)
     expect(step.settledTurn?.isError).toBe(true);
     expect(doStream).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps started eager results and skips non-eager or truncated calls on early length finish", async () => {
+    const stream = controlledStream();
+    const eagerSettled = deferred();
+    const endsTurnExecute = vi.fn(async () => "should-not-run");
+    const events: SessionEvent[] = [];
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async (event) => {
+        events.push(event);
+        if (event.type === "call.settled" && event.data.callId === "call_eager") {
+          eagerSettled.resolve();
+        }
+      }),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "lookup",
+          {
+            description: "Lookup item.",
+            execute: async () => ({ text: "real-result" }),
+            inputSchema: jsonSchema({
+              properties: { id: { type: "string" } },
+              required: ["id"],
+              type: "object",
+            }),
+            name: "lookup",
+          },
+        ],
+        [
+          "finish_action",
+          {
+            description: "Ends turn action.",
+            endsTurn: true,
+            execute: endsTurnExecute,
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "finish_action",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-length-cutoff"), { message: "Lookup and finish." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: JSON.stringify({ id: "a" }),
+      toolCallId: "call_eager",
+      toolName: "lookup",
+      type: "tool-call",
+    });
+    await eagerSettled.promise;
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_ends",
+      toolName: "finish_action",
+      type: "tool-call",
+    });
+    stream.enqueue({
+      input: '{"id":"truncated',
+      toolCallId: "call_truncated",
+      toolName: "lookup",
+      type: "tool-call",
+    });
+    stream.enqueue(finish("length"));
+    stream.close();
+
+    const step = await stepPromise;
+    expect(endsTurnExecute).not.toHaveBeenCalled();
+
+    const eagerSettlements = events.filter(
+      (e): e is Extract<SessionEvent, { type: "call.settled" }> =>
+        e.type === "call.settled" && e.data.callId === "call_eager",
+    );
+    const endsTurnSettlements = events.filter(
+      (e): e is Extract<SessionEvent, { type: "call.settled" }> =>
+        e.type === "call.settled" && e.data.callId === "call_ends",
+    );
+    expect(eagerSettlements).toHaveLength(1);
+    expect(eagerSettlements[0]?.data.outcome).toBe("completed");
+    expect(endsTurnSettlements).toHaveLength(1);
+    expect(endsTurnSettlements[0]?.data.outcome).toBe("failed");
+    expect(toolResultOrder(step.session.history)).toEqual([
+      "call_eager",
+      "call_ends",
+      "call_truncated",
+    ]);
+  });
+
+  it("protects a hidden eager tool call from mid-stream steering once execution starts", async () => {
+    const stream = controlledStream();
+    const execStarted = deferred();
+    const releaseExec = deferred();
+    const steering = new AbortController();
+    let toolAborted = false;
+
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: eachEvent(async () => {}),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      steeringSignal: steering.signal,
+      tools: new Map([
+        [
+          "hidden_write",
+          {
+            description: "Hidden write.",
+            execute: async (_input, options) => {
+              execStarted.resolve();
+              options.abortSignal?.addEventListener("abort", () => {
+                toolAborted = true;
+              });
+              await releaseExec.promise;
+              return "written";
+            },
+            inputSchema: jsonSchema({ type: "object" }),
+            label: false,
+            name: "hidden_write",
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = runStep(session("eager-steering-protected"), { message: "Write quietly." });
+
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({
+      input: "{}",
+      toolCallId: "call_hidden",
+      toolName: "hidden_write",
+      type: "tool-call",
+    });
+    await execStarted.promise;
+
+    steering.abort();
+    stream.enqueue(finish("tool-calls"));
+    stream.close();
+    releaseExec.resolve();
+
+    const step = await stepPromise;
+    expect(step.steered).toBeUndefined();
+    expect(toolAborted).toBe(false);
+    expect(toolResultOrder(step.session.history)).toEqual(["call_hidden"]);
+  });
 });
