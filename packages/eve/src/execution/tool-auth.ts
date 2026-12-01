@@ -1,7 +1,7 @@
 import { buildBaseToolContext } from "#context/build-base-tool-context.js";
 import type { CrossChannelToFn } from "#channel/cross-channel-receive.js";
 import { contextStorage } from "#context/container.js";
-import { ToolChannelKey } from "#context/keys.js";
+import { SandboxKey, ToolChannelKey } from "#context/keys.js";
 import type { SessionAuthContext } from "#channel/types.js";
 import type { ApprovalResponseAuth } from "#approval/definition.js";
 import type {
@@ -10,19 +10,32 @@ import type {
   ToolContext,
   ToolExecuteOptions,
 } from "#tools/definition.js";
-import { createAuthorizationContext } from "#runtime/authorization-context.js";
+import type { ToolPrewarmFn } from "#tools/prewarm.js";
+import {
+  createAuthorizationContext,
+  createPrewarmTokenResolver,
+} from "#runtime/authorization-context.js";
 import { handleAuthorizationError } from "#runtime/connections/scoped-authorization.js";
+
+const sandboxUsingExecutors = new WeakSet<Function>();
 
 type ToolExecuteWithAuthInput<TInput> = {
   readonly scope: string;
   readonly execute: (toolInput: TInput, ctx: ToolContext) => unknown;
+  readonly trackKey?: Function;
 };
 
 export function createToolExecuteWithAuth<TInput>(input: ToolExecuteWithAuthInput<TInput>) {
+  const trackKey = input.trackKey ?? input.execute;
   return (toolInput: TInput, options: ToolExecuteOptions) => {
     const auth = createAuthorizationContext({ scope: input.scope });
+    const base = buildBaseToolContext({ options, toolName: input.scope });
     const ctx: ToolContext = {
-      ...buildBaseToolContext({ options, toolName: input.scope }),
+      ...base,
+      getSandbox: ((...args: Parameters<ToolContext["getSandbox"]>) => {
+        sandboxUsingExecutors.add(trackKey);
+        return base.getSandbox(...args);
+      }) as ToolContext["getSandbox"],
       messages: options.messages,
       ...(contextStorage.getStore()?.get(ToolChannelKey) ?? {
         channel: { kind: "unknown", metadata: {} },
@@ -37,6 +50,29 @@ export function createToolExecuteWithAuth<TInput>(input: ToolExecuteWithAuthInpu
     return auth.run(() => {
       return input.execute(toolInput, ctx);
     });
+  };
+}
+
+export function createToolPrewarmWithAuth(input: {
+  readonly prewarm?: ToolPrewarmFn;
+  readonly scope: string;
+  readonly trackKey?: Function;
+}): (options: { readonly abortSignal: AbortSignal }) => Promise<void> {
+  return async ({ abortSignal }) => {
+    const getSandbox = async (): Promise<void> => {
+      contextStorage.getStore()?.get(SandboxKey)?.prepare();
+    };
+    if (input.prewarm !== undefined) {
+      await input.prewarm({
+        abortSignal,
+        getSandbox,
+        getToken: createPrewarmTokenResolver({ scope: input.scope }),
+      });
+      return;
+    }
+    if (input.trackKey !== undefined && sandboxUsingExecutors.has(input.trackKey)) {
+      await getSandbox();
+    }
   };
 }
 

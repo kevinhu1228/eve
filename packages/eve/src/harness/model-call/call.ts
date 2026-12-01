@@ -528,6 +528,18 @@ export class ModelCaller {
     const { catalog, generation } = this.input;
     const excludedActionToolNames = new Set([REPLY_TOOL_NAME]);
     const streamResult = await agent.stream({ abortSignal: generation.signal, messages });
+    const prewarmed = new Set<string>();
+    const prewarmTool = (toolName: string): void => {
+      if (generation.signal.aborted) return;
+      const definition = catalog.get(toolName);
+      if (definition?.prewarm === undefined) return;
+      const key = definition.prewarmKey ?? definition.name;
+      if (prewarmed.has(key)) return;
+      prewarmed.add(key);
+      void Promise.resolve()
+        .then(() => definition.prewarm!({ abortSignal: generation.signal }))
+        .catch(() => {});
+    };
     const publish: typeof step.publish = async (publication, published) => {
       this.acceptedOutput = true;
       await step.publish(publication, published);
@@ -538,6 +550,7 @@ export class ModelCaller {
       toEntryStream(
         interruptStreamOnFailure(streamResult.fullStream, generation.signal),
         catalog.resolve,
+        prewarmTool,
       ),
       {
         excludedActionToolNames,

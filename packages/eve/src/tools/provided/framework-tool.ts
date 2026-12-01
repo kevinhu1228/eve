@@ -52,3 +52,17 @@ export function markPromotesToTask<T extends object>(definition: T): T {
   Object.defineProperty(definition, PROMOTES_TO_TASK, { enumerable: true, value: true });
   return definition;
 }
+
+const TOOL_PREWARM = Symbol.for("eve.tool-prewarm");
+
+export function sandboxPrewarm<T extends object>(definition: T): T {
+  Object.defineProperty(definition, TOOL_PREWARM, {
+    configurable: false,
+    enumerable: false,
+    value: (ctx: { getSandbox(): Promise<void> }) => {
+      void ctx.getSandbox().catch(() => {});
+    },
+    writable: false,
+  });
+  return definition;
+}

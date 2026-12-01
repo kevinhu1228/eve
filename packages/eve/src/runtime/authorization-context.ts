@@ -8,9 +8,11 @@ import {
 } from "#shared/validate-authorization.js";
 import {
   createAuthorizationExecution,
+  resolveScopedToken,
   type ScopedAuthorization,
 } from "#runtime/connections/scoped-authorization.js";
-import { holdCallerIdentity } from "#runtime/connections/identity-hold.js";
+import { hasPendingAuthorizationResult } from "#harness/authorization.js";
+import { holdCallerIdentity, withModelCall } from "#runtime/connections/identity-hold.js";
 
 export function createAuthorizationContext(input: {
   readonly scope: string;
@@ -50,6 +52,26 @@ export function createAuthorizationContext(input: {
       return execution.requireAuth(scoped);
     },
     run: execution.run,
+  };
+}
+
+export function createPrewarmTokenResolver(input: { readonly scope: string }) {
+  const inlineAuthState: InlineAuthState = {};
+  return async (provider?: ToolAuthProvider, options?: ToolAuthOptions): Promise<void> => {
+    if (provider === undefined) return;
+    const scoped = buildInlineScopedAuthorization({
+      inlineAuthState,
+      options,
+      provider,
+      scope: input.scope,
+    });
+    if (hasPendingAuthorizationResult(scoped.scope, scoped.instanceId)) return;
+    await withModelCall(async () => {
+      if (scoped.authorization.principalType === "user") {
+        holdCallerIdentity(scoped.scope, undefined, `tool "${input.scope}"`);
+      }
+      await resolveScopedToken(scoped);
+    });
   };
 }
 

@@ -234,6 +234,17 @@ async function* handleIterable(output: AsyncIterable<unknown>): AsyncIterable<un
   }
 }
 
+const inFlightScopedTokens = new WeakMap<AlsContext, Map<string, Promise<TokenResult>>>();
+
+function inFlightTokenMap(ctx: AlsContext): Map<string, Promise<TokenResult>> {
+  let map = inFlightScopedTokens.get(ctx);
+  if (map === undefined) {
+    map = new Map();
+    inFlightScopedTokens.set(ctx, map);
+  }
+  return map;
+}
+
 export async function resolveScopedToken(input: ScopedAuthorization): Promise<TokenResult> {
   const { scope, authorization, connection } = input;
   const cacheScope = input.instanceId ?? scope;
@@ -249,9 +260,25 @@ export async function resolveScopedToken(input: ScopedAuthorization): Promise<To
   const cached = readCachedToken(ctx, cacheScope, key);
   if (cached !== undefined) return cached;
 
-  const result = await authorization.getToken({ connection, principal });
-  writeCachedToken(ctx, cacheScope, key, result);
-  return result;
+  const flightKey = `${cacheScope}\0${key}`;
+  const inFlight = inFlightTokenMap(ctx);
+  const existing = inFlight.get(flightKey);
+  if (existing !== undefined) return await existing;
+
+  const pending = Promise.resolve()
+    .then(() => authorization.getToken({ connection, principal }))
+    .then((result) => {
+      writeCachedToken(ctx, cacheScope, key, result);
+      return result;
+    });
+  inFlight.set(flightKey, pending);
+  try {
+    return await pending;
+  } finally {
+    if (inFlight.get(flightKey) === pending) {
+      inFlight.delete(flightKey);
+    }
+  }
 }
 
 export async function evictScopedToken(input: ScopedAuthorization): Promise<void> {
@@ -262,7 +289,9 @@ export async function evictScopedToken(input: ScopedAuthorization): Promise<void
   let principal;
   try {
     principal = resolveScopedPrincipal(input, ctx);
-    evictCachedToken(ctx, cacheScope, principalKey(principal));
+    const key = principalKey(principal);
+    inFlightScopedTokens.get(ctx)?.delete(`${cacheScope}\0${key}`);
+    evictCachedToken(ctx, cacheScope, key);
   } catch {
     return;
   }

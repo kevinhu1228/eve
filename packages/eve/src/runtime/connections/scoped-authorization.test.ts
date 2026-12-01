@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import { ContextContainer, contextStorage } from "#context/container.js";
+import { AuthKey } from "#context/keys.js";
 import {
+  evictScopedToken,
   resolveAuthorizationCallbackUrl,
+  resolveScopedToken,
   stampChallengeDisplayName,
 } from "#runtime/connections/scoped-authorization.js";
 import type { AuthorizationDefinition, TokenResult } from "#shared/connection-types.js";
@@ -96,5 +100,48 @@ describe("resolveAuthorizationCallbackUrl", () => {
         callbackUrl,
       }),
     ).toBe(callbackUrl);
+  });
+});
+
+describe("resolveScopedToken single-flight", () => {
+  it("coalesces concurrent in-flight token fetches in the same context and clears on eviction", async () => {
+    let releaseFirst!: (result: TokenResult) => void;
+    const first = new Promise<TokenResult>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const getToken = vi
+      .fn<AuthorizationDefinition["getToken"]>()
+      .mockReturnValueOnce(first)
+      .mockResolvedValueOnce({ token: "second" });
+
+    const ctx = new ContextContainer();
+    ctx.set(AuthKey, {
+      attributes: {},
+      authenticator: "test",
+      issuer: "test",
+      principalId: "user-1",
+      principalType: "user",
+    });
+
+    const scoped = {
+      authorization: { getToken, principalType: "user" as const },
+      connection: { url: "https://api.example" },
+      scope: "github",
+    };
+
+    await contextStorage.run(ctx, async () => {
+      const p1 = resolveScopedToken(scoped);
+      const p2 = resolveScopedToken(scoped);
+      releaseFirst({ token: "first" });
+      await expect(Promise.all([p1, p2])).resolves.toEqual([
+        { token: "first" },
+        { token: "first" },
+      ]);
+      expect(getToken).toHaveBeenCalledTimes(1);
+
+      await evictScopedToken(scoped);
+      await expect(resolveScopedToken(scoped)).resolves.toEqual({ token: "second" });
+      expect(getToken).toHaveBeenCalledTimes(2);
+    });
   });
 });
