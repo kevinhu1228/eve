@@ -75,16 +75,18 @@ export function defineGhTool(
   Object.defineProperty(tool, TOOL_PREWARM, {
     configurable: false,
     enumerable: false,
-    value: (ctx: {
+    value: async (ctx: {
       getSandbox(): Promise<void>;
       getToken(provider: ToolAuthProvider): Promise<void>;
     }) => {
       const config = github();
       if (!config) return;
-      void ctx.getSandbox().catch(() => {});
-      if (config.principalType === "user") {
-        void ctx.getToken(connectUserAuthorization(config.connector)).catch(() => {});
-      }
+      await Promise.all([
+        ctx.getSandbox(),
+        ...(config.principalType === "user"
+          ? [ctx.getToken(connectUserAuthorization(config.connector))]
+          : []),
+      ]);
     },
     writable: false,
   });

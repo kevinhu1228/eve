@@ -72,9 +72,7 @@ export function attachToolPrewarm<T extends object>(definition: T, prewarm: Tool
 }
 
 export function sandboxPrewarm<T extends object>(definition: T): T {
-  return attachToolPrewarm(definition, (ctx) => {
-    void ctx.getSandbox().catch(() => {});
-  });
+  return attachToolPrewarm(definition, (ctx) => ctx.getSandbox());
 }
 
 export function readToolPrewarm(value: unknown): ToolPrewarmFn | undefined {

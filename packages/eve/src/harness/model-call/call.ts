@@ -531,7 +531,13 @@ export class ModelCaller {
     const prewarmed = new Set<string>();
     const prewarmTool = (toolName: string): void => {
       if (generation.signal.aborted) return;
-      const definition = catalog.get(toolName);
+      let definition: ReturnType<typeof catalog.get>;
+      try {
+        definition = catalog.get(toolName);
+      } catch (error) {
+        log.debug("tool prewarm lookup failed", { error, toolName });
+        return;
+      }
       if (definition?.prewarm === undefined) return;
       const key = definition.prewarmKey ?? definition.name;
       if (prewarmed.has(key)) return;

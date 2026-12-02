@@ -141,6 +141,7 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
     );
     stream.enqueue({ type: "stream-start", warnings: [] });
     stream.enqueue({ id: "call_1", toolName: "bash", type: "tool-input-start" });
+    stream.enqueue({ id: "call_2", toolName: "bash", type: "tool-input-start" });
     await prepared.promise;
     expect(prepare).toHaveBeenCalledTimes(1);
 
@@ -152,7 +153,6 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
       toolName: "bash",
       type: "tool-call",
     });
-    stream.enqueue({ id: "call_2", toolName: "bash", type: "tool-input-start" });
     stream.finish("call_2", "bash", '{"command":"git diff"}');
     await stepPromise;
     expect(prepare).toHaveBeenCalledTimes(1);
@@ -469,5 +469,55 @@ describe("speculative tool resource prewarming (real AI SDK)", () => {
 
     await expect(stepPromise).rejects.toThrow();
     expect(prewarm).not.toHaveBeenCalled();
+  });
+
+  it("allows a real tool call to succeed after a speculative sandbox open fails", async () => {
+    const stream = controlledStream();
+    const firstFailed = deferred();
+    const { ctx, session } = createSetup("prewarm-sandbox-retry");
+    const mock = mockSandbox();
+    const open = vi.fn(async () => {
+      firstFailed.resolve();
+      throw new Error("transient sandbox resume failure");
+    });
+    const get = vi.fn(async () => await mock.access.get());
+    ctx.setVirtualContext(SandboxKey, { ...mock.access, get, open });
+
+    const rawExecute = async (_input: unknown, toolCtx: ToolContext) => {
+      await toolCtx.getSandbox();
+      return "recovered";
+    };
+    const runStep = createTestKernel({
+      agent: { model: { id: "m" } },
+      handleEvent: async (pub) => foldPublication(ctx, pub),
+      resolveModel: async () => new MockLanguageModelV3({ doStream: async () => stream.result }),
+      tools: new Map([
+        [
+          "bash",
+          {
+            description: "Run bash.",
+            execute: createToolExecuteWithAuth({ execute: rawExecute, scope: "bash" }),
+            inputSchema: jsonSchema({ type: "object" }),
+            name: "bash",
+            prewarm: createToolPrewarmWithAuth({
+              prewarm: readToolPrewarm(createBashTool()),
+              scope: "bash",
+              trackKey: rawExecute,
+            }),
+          },
+        ],
+      ]),
+    });
+
+    const stepPromise = contextStorage.run(ctx, () => runStep(session, { message: "Run." }));
+    stream.enqueue({ type: "stream-start", warnings: [] });
+    stream.enqueue({ id: "call_1", toolName: "bash", type: "tool-input-start" });
+    await firstFailed.promise;
+    stream.finish("call_1", "bash", '{"command":"ls"}');
+
+    const step = await stepPromise;
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(step.settledTurn?.isError).not.toBe(true);
   });
 });
