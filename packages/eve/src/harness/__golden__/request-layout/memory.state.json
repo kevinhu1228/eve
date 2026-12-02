@@ -173,18 +173,18 @@
     "snapshot": {
       "session": {
         "compaction": {
-          "estimateRatio": 0.0006345177664974619,
+          "estimateRatio": 0.0006329113924050633,
           "lastKnownInputTokens": 1,
           "lastKnownPromptMessageCount": 4,
           "measurementsByModel": {
             "eve-test/layout": {
               "inputTokens": 1,
               "promptMessageCount": 4,
-              "requestEnvelopeTokens": 1497
+              "requestEnvelopeTokens": 1501
             }
           },
           "recentRewrite": true,
-          "requestEnvelopeTokens": 1497
+          "requestEnvelopeTokens": 1501
         },
         "continuationToken": "http:layout-memory",
         "sandboxState": {
