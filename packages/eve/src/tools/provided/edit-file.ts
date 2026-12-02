@@ -2,7 +2,7 @@ import type { SandboxSession } from "#public/sandbox/index.js";
 import { defineTool, toolOutput, type ToolDefinition } from "#public/tools/index.js";
 import { defineJsonSchema, prepareJsonSchema } from "#tools/schema.js";
 
-import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";
+import { frameworkTool } from "./framework-tool.js";
 
 /*!
  * Ported from pi's `edit` tool (packages/coding-agent/src/core/tools/edit.ts and
@@ -121,8 +121,6 @@ export const editFile: ToolDefinition<EditFileToolInput, EditFileToolOutput> = f
       toolOutput.text(`Successfully replaced ${output.replacements} block(s) in ${output.path}.`),
   }),
 );
-
-sandboxPrewarm(editFile);
 
 export default editFile;
 

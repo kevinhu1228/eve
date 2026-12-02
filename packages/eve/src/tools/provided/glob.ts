@@ -109,7 +109,5 @@ function isGlobResult(output: unknown): output is GlobToolOutput {
   );
 }
 
-sandboxPrewarm(glob);
-
 export default glob;
-import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";
+import { frameworkTool } from "./framework-tool.js";

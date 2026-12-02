@@ -7,35 +7,40 @@ import type { ApprovalResponseAuth } from "#approval/definition.js";
 import type {
   ApprovedCall,
   ToolAuthOptions,
+  ToolAuthProvider,
   ToolContext,
   ToolExecuteOptions,
 } from "#tools/definition.js";
-import type { ToolPrewarmFn } from "#tools/provided/framework-tool.js";
 import {
   createAuthorizationContext,
   createPrewarmTokenResolver,
 } from "#runtime/authorization-context.js";
 import { handleAuthorizationError } from "#runtime/connections/scoped-authorization.js";
 
-const sandboxUsingExecutors = new WeakSet<Function>();
+const TOOL_PREWARM = Symbol.for("eve.tool-prewarm");
+
+export type ToolPrewarmFn = (ctx: {
+  readonly abortSignal: AbortSignal;
+  getSandbox(): Promise<void>;
+  getToken(provider: ToolAuthProvider, options?: ToolAuthOptions): Promise<void>;
+}) => void | Promise<void>;
+
+export function readToolPrewarm(value: unknown): ToolPrewarmFn | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const prewarm = Reflect.get(value, TOOL_PREWARM);
+  return typeof prewarm === "function" ? (prewarm as ToolPrewarmFn) : undefined;
+}
 
 type ToolExecuteWithAuthInput<TInput> = {
   readonly scope: string;
   readonly execute: (toolInput: TInput, ctx: ToolContext) => unknown;
-  readonly trackKey?: Function;
 };
 
 export function createToolExecuteWithAuth<TInput>(input: ToolExecuteWithAuthInput<TInput>) {
-  const trackKey = input.trackKey ?? input.execute;
   return (toolInput: TInput, options: ToolExecuteOptions) => {
     const auth = createAuthorizationContext({ scope: input.scope });
-    const base = buildBaseToolContext({ options, toolName: input.scope });
     const ctx: ToolContext = {
-      ...base,
-      getSandbox: ((...args: Parameters<ToolContext["getSandbox"]>) => {
-        sandboxUsingExecutors.add(trackKey);
-        return base.getSandbox(...args);
-      }) as ToolContext["getSandbox"],
+      ...buildBaseToolContext({ options, toolName: input.scope }),
       messages: options.messages,
       ...(contextStorage.getStore()?.get(ToolChannelKey) ?? {
         channel: { kind: "unknown", metadata: {} },
@@ -54,26 +59,18 @@ export function createToolExecuteWithAuth<TInput>(input: ToolExecuteWithAuthInpu
 }
 
 export function createToolPrewarmWithAuth(input: {
-  readonly prewarm?: ToolPrewarmFn;
+  readonly prewarm: ToolPrewarmFn;
   readonly scope: string;
-  readonly trackKey?: Function;
 }): (options: { readonly abortSignal: AbortSignal }) => Promise<void> {
   return async ({ abortSignal }) => {
-    const getSandbox = async (): Promise<void> => {
-      if (abortSignal.aborted) return;
-      await contextStorage.getStore()?.get(SandboxKey)?.open();
-    };
-    if (input.prewarm !== undefined) {
-      await input.prewarm({
-        abortSignal,
-        getSandbox,
-        getToken: createPrewarmTokenResolver({ scope: input.scope }),
-      });
-      return;
-    }
-    if (input.trackKey !== undefined && sandboxUsingExecutors.has(input.trackKey)) {
-      await getSandbox();
-    }
+    await input.prewarm({
+      abortSignal,
+      getSandbox: async () => {
+        if (abortSignal.aborted) return;
+        await contextStorage.getStore()?.get(SandboxKey)?.open();
+      },
+      getToken: createPrewarmTokenResolver({ scope: input.scope }),
+    });
   };
 }
 

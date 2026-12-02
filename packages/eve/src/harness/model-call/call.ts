@@ -16,6 +16,7 @@ import {
   DisabledProviderToolsKey,
   HistoryStateKey,
   ModelMaxOutputTokensKey,
+  SandboxKey,
 } from "#context/keys.js";
 import type { StepCatalog } from "#execution/catalog/step-catalog.js";
 import { visibleSkillNotice } from "#execution/skills/instructions.js";
@@ -98,6 +99,14 @@ const log = createLogger("harness.tool-loop");
 
 const MODEL_OUTPUT_TIMEOUT_MS = 10 * 60_000;
 const REASONING_TAIL_CHARS = 1_500;
+const SANDBOX_FRAMEWORK_TOOLS = new Set([
+  "bash",
+  "edit_file",
+  "glob",
+  "grep",
+  "read_file",
+  "write_file",
+]);
 
 export interface ModelCallOptions {
   readonly compactedAfterOverflow?: boolean;
@@ -538,12 +547,21 @@ export class ModelCaller {
         log.debug("tool prewarm lookup failed", { error, toolName });
         return;
       }
-      if (definition?.prewarm === undefined) return;
-      const key = definition.prewarmKey ?? definition.name;
+      if (definition === undefined) return;
+      const run =
+        definition.prewarm ??
+        (definition.frameworkTool === true && SANDBOX_FRAMEWORK_TOOLS.has(definition.name)
+          ? async ({ abortSignal }: { readonly abortSignal: AbortSignal }) => {
+              if (!abortSignal.aborted) await step.ctx.get(SandboxKey)?.open();
+            }
+          : undefined);
+      if (run === undefined) return;
+      const key =
+        definition.prewarm !== undefined ? (definition.prewarmKey ?? definition.name) : "sandbox";
       if (prewarmed.has(key)) return;
       prewarmed.add(key);
       void Promise.resolve()
-        .then(() => definition.prewarm!({ abortSignal: generation.signal }))
+        .then(() => run({ abortSignal: generation.signal }))
         .catch((error: unknown) => {
           log.debug("tool prewarm failed", { error, toolName });
         });

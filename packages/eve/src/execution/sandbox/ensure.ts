@@ -120,6 +120,7 @@ export async function ensureSandboxAccess(
   let stopped: OpenedSandbox | undefined;
   let opening: Promise<OpenedSandbox> | undefined;
   let requiring: Promise<OpenedSandbox> | undefined;
+  let speculativeRequiring: Promise<OpenedSandbox> | undefined;
   const tracking = input.shutdownTracking ?? "session";
   const appRoot =
     getRuntimeCompiledArtifactsSandboxAppRoot(input.compiledArtifactsSource) ?? process.cwd();
@@ -401,6 +402,7 @@ export async function ensureSandboxAccess(
     opened = undefined;
     opening = undefined;
     requiring = undefined;
+    speculativeRequiring = undefined;
     return current;
   }
 
@@ -467,9 +469,22 @@ export async function ensureSandboxAccess(
     },
     async get() {
       await preparations;
-      return await openSession();
+      const joined = requiring;
+      try {
+        return await openSession();
+      } catch (error) {
+        if (joined !== undefined && joined === speculativeRequiring) {
+          return await openSession();
+        }
+        throw error;
+      }
     },
-    open: openSession,
+    async open() {
+      const started = requiring === undefined;
+      const pending = requireOpened();
+      if (started) speculativeRequiring = pending;
+      return (await pending).sandbox;
+    },
     prepare(work) {
       enqueue(work === undefined ? requireOpened : () => work(openSession));
     },

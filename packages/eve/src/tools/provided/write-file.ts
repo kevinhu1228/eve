@@ -92,7 +92,5 @@ function isWriteFileResult(output: unknown): output is WriteFileToolOutput {
   );
 }
 
-sandboxPrewarm(writeFile);
-
 export default writeFile;
-import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";
+import { frameworkTool } from "./framework-tool.js";

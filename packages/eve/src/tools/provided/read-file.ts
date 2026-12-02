@@ -169,7 +169,5 @@ function formatReadFileModelOutput(output: ReadFileToolOutput): string {
   return `${output.content}\n[Truncated: showing through line ${shownEnd} of ${output.totalLines}.${continuation}]`;
 }
 
-sandboxPrewarm(readFile);
-
 export default readFile;
-import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";
+import { frameworkTool } from "./framework-tool.js";

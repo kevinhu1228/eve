@@ -24,7 +24,7 @@ import type { PreparedRuntimeTool } from "#runtime/sessions/turn.js";
 import { workflowIdForHandling } from "#runtime/subagents/workflow-reference.js";
 import { findRegisteredRuntimeTool } from "#runtime/tools/registry.js";
 import type { ResolvedToolDefinition } from "#runtime/types.js";
-import { createToolExecuteWithAuth, createToolPrewarmWithAuth } from "#execution/tool-auth.js";
+import { createToolExecuteWithAuth } from "#execution/tool-auth.js";
 import {
   createPreparedWorkflowToolHarnessDefinition,
   createWorkflowToolHarnessDefinition,
@@ -218,13 +218,6 @@ function createRegisteredHarnessToolDefinition(input: {
     name: def.name,
     approval: def.approval,
     outputSchema: def.outputSchema,
-    ...(rawExecute !== undefined && {
-      prewarm: createToolPrewarmWithAuth({
-        prewarm: def.prewarm,
-        scope: def.name,
-        trackKey: rawExecute,
-      }),
-    }),
     rootOnly: input.rootOnly,
     toModelOutput: def.toModelOutput,
     ...(def.workflowProgram !== undefined && { workflowProgram: def.workflowProgram }),
@@ -241,5 +234,5 @@ function resolveAuthoredExecute(input: {
     return undefined;
   }
   const authored = rawExecute as (toolInput: unknown, ctx: unknown) => unknown;
-  return createToolExecuteWithAuth({ execute: authored, scope, trackKey: rawExecute });
+  return createToolExecuteWithAuth({ execute: authored, scope });
 }

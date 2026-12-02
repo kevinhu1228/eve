@@ -2,7 +2,11 @@ import { assertNotConnectionOwned } from "#connections/ownership.js";
 import type { ContextContainer } from "#context/container.js";
 import type { ContextReader } from "#context/key.js";
 import { TOOL_SLUG_PATTERN, TOOL_SLUG_RULE } from "#discover/grammar.js";
-import { createToolExecuteWithAuth, createToolPrewarmWithAuth } from "#execution/tool-auth.js";
+import {
+  createToolExecuteWithAuth,
+  createToolPrewarmWithAuth,
+  readToolPrewarm,
+} from "#execution/tool-auth.js";
 import type { HarnessToolDefinition } from "#harness/execute-tool.js";
 import { compiledBundleOf } from "#runtime/sessions/runtime-context-keys.js";
 import { workflowIdForHandling } from "#runtime/subagents/workflow-reference.js";
@@ -10,11 +14,7 @@ import type { ResolvedDynamicDefinition } from "#runtime/types.js";
 import type { JsonObject } from "#shared/json.js";
 import type { InternalToolDefinition, ToolDefinition } from "#tools/definition.js";
 import { isBrandedToolEntry, type DynamicToolEntry } from "#tools/dynamic.js";
-import {
-  isFrameworkTool,
-  isPromotesToTask,
-  readToolPrewarm,
-} from "#tools/provided/framework-tool.js";
+import { isFrameworkTool, isPromotesToTask } from "#tools/provided/framework-tool.js";
 import {
   serializeInputSchema,
   serializeOutputSchema,
@@ -237,12 +237,9 @@ function liveTool(
     execute: createToolExecuteWithAuth({
       execute: (input, context) => entry.execute(input as never, context),
       scope: name,
-      trackKey: entry.execute,
     }),
-    prewarm: createToolPrewarmWithAuth({
-      prewarm,
-      scope: name,
-      trackKey: entry.execute,
+    ...(prewarm !== undefined && {
+      prewarm: createToolPrewarmWithAuth({ prewarm, scope: name }),
     }),
   };
 }

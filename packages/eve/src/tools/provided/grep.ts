@@ -120,7 +120,5 @@ function isGrepResult(output: unknown): output is GrepToolOutput {
   );
 }
 
-sandboxPrewarm(grep);
-
 export default grep;
-import { frameworkTool, sandboxPrewarm } from "./framework-tool.js";
+import { frameworkTool } from "./framework-tool.js";

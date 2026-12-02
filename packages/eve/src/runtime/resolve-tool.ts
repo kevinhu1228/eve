@@ -6,7 +6,6 @@ import {
   isPromotesToTask,
   markInteractionOnly,
   markPromotesToTask,
-  readToolPrewarm,
 } from "#tools/provided/framework-tool.js";
 import type { CompiledModuleMap } from "#compiler/module-map.js";
 import { expectFunction, expectObjectRecord } from "#internal/authored-module.js";
@@ -80,7 +79,6 @@ export async function resolveToolDefinition(
         ? undefined
         : (input: unknown) => createWorkflowProgramExecuteInput(workflowProgram, input);
 
-    const prewarm = readToolPrewarm(resolvedRecord);
     const resolved: ResolvedToolDefinition = {
       availableInSubagents: definition.availableInSubagents,
       behavior: definition.behavior,
@@ -94,7 +92,6 @@ export async function resolveToolDefinition(
       name: definition.name,
       owner,
       outputSchema,
-      ...(prewarm !== undefined && { prewarm }),
       sourceId: definition.sourceId,
       sourceKind: "module",
       ...(workflowProgram !== undefined && { workflowProgram }),

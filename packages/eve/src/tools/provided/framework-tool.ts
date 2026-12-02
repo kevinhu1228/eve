@@ -52,31 +52,3 @@ export function markPromotesToTask<T extends object>(definition: T): T {
   Object.defineProperty(definition, PROMOTES_TO_TASK, { enumerable: true, value: true });
   return definition;
 }
-
-const TOOL_PREWARM = Symbol.for("eve.tool-prewarm");
-
-export interface ToolPrewarmContext {
-  readonly abortSignal: AbortSignal;
-  getSandbox(): Promise<void>;
-  getToken(
-    provider: import("#public/tools/index.js").ToolAuthProvider,
-    options?: import("#public/tools/index.js").ToolAuthOptions,
-  ): Promise<void>;
-}
-
-export type ToolPrewarmFn = (ctx: ToolPrewarmContext) => void | Promise<void>;
-
-export function attachToolPrewarm<T extends object>(definition: T, prewarm: ToolPrewarmFn): T {
-  Object.defineProperty(definition, TOOL_PREWARM, { value: prewarm });
-  return definition;
-}
-
-export function sandboxPrewarm<T extends object>(definition: T): T {
-  return attachToolPrewarm(definition, (ctx) => ctx.getSandbox());
-}
-
-export function readToolPrewarm(value: unknown): ToolPrewarmFn | undefined {
-  if (typeof value !== "object" || value === null) return undefined;
-  const prewarm = Reflect.get(value, TOOL_PREWARM);
-  return typeof prewarm === "function" ? (prewarm as ToolPrewarmFn) : undefined;
-}
