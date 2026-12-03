@@ -30,12 +30,25 @@ import { getWorld } from "#internal/workflow/runtime.js";
 
 const log = createLogger("channel.dispatch");
 
+function decodeRouteParams(event: H3Event): Record<string, string> | undefined {
+  try {
+    return getRouterParams(event, { decode: true });
+  } catch (error) {
+    if (error instanceof URIError) return undefined;
+    throw error;
+  }
+}
+
 export async function dispatchChannelRequest(
   event: H3Event,
   routeKey: string,
   config: NitroArtifactsConfig,
 ): Promise<Response> {
-  const params = getRouterParams(event, { decode: true });
+  const params = decodeRouteParams(event);
+  if (params === undefined) {
+    return Response.json({ error: "Malformed request path.", ok: false }, { status: 400 });
+  }
+
   return await traceChannelRequest({ request: event.req, routeKey }, async (span) => {
     const requestTraceContext =
       span?.reference ?? otelTrace.getSpan(otelContext.active())?.spanContext();
@@ -101,7 +114,11 @@ export async function dispatchChannelWebSocketRequest(
   routeKey: string,
   config: NitroArtifactsConfig,
 ): Promise<WebSocketRouteHooks> {
-  const params = getRouterParams(event, { decode: true });
+  const params = decodeRouteParams(event);
+  if (params === undefined) {
+    return rejectWebSocketUpgrade({ error: "Malformed request path.", ok: false }, 400);
+  }
+
   const bundle = await resolveNitroChannelRuntimeBundle(config);
   const matchedChannel = channelsByRouteKey(bundle.channels).get(routeKey);
 
@@ -256,7 +273,10 @@ export async function resolveAcceptedDeploymentId(
   const hosted = process.env.VERCEL_DEPLOYMENT_ID?.trim();
   if (hosted !== undefined && hosted.length > 0) return validateDeploymentId(hosted);
 
-  if (config.kind === "development" && process.env[DEVELOPMENT_WORKFLOW_SECRET_ENV] === undefined) {
+  if (
+    config.kind === "development" &&
+    (config.inProcess !== undefined || process.env[DEVELOPMENT_WORKFLOW_SECRET_ENV] === undefined)
+  ) {
     return undefined;
   }
   return validateDeploymentId(await (await getWorld()).getDeploymentId());

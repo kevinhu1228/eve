@@ -30,7 +30,7 @@ import { REPLY_TOOL_NAME } from "#protocol/reply-tool.js";
 import { SKILL_TOOL_NAME } from "#protocol/catalog-tools.js";
 import type { GenerationSteering } from "#harness/generation-steering.js";
 import { interruptStreamOnFailure } from "#harness/interruptible-stream.js";
-import type { HarnessModelMessage } from "#harness/messages.js";
+import { type HarnessModelMessage, validateHarnessModelMessages } from "#harness/messages.js";
 import {
   ContentFilteredModelResponseError,
   EmptyModelResponseError,
@@ -38,7 +38,13 @@ import {
   rejectsCredential,
   isContextOverflowError,
 } from "#harness/model-call/errors.js";
-import { type ModelProfile, resolveModelProfile } from "#harness/model-profile.js";
+import {
+  modelIdentity,
+  type ModelProfile,
+  prepareNativeCompactionRequest,
+  resolveModelProfile,
+  unreadableCompactionWarning,
+} from "#harness/model-profile.js";
 import { awaitsProviderToolResult } from "#shared/provider-tool-history.js";
 import { estimateRequestEnvelope } from "#harness/request-envelope.js";
 import { summarizeKnownError } from "#harness/semantic-errors/index.js";
@@ -78,13 +84,19 @@ import {
   resolveMaxOutputTokens,
   rethrowNoOutputAsEmptyResponse,
 } from "./recovery.js";
-import { stepDraft, stepMessages, stepSystem } from "#definitions/step.js";
+import {
+  evaluateStepValues,
+  stepCatalog,
+  stepDraft,
+  stepMessages,
+  stepSystem,
+} from "#definitions/step.js";
 import { modelInstructions, type RequestMessages, withTrailingUserNote } from "./request.js";
 import { answerSkippedToolCalls, extractToolResultCallIds, withCallResults } from "./response.js";
 import { ALLOW_RETRY, runModelCallWithRetries, STOP_RETRY } from "./retry.js";
 import { withUniqueCallIds } from "./unique-call-ids.js";
 import { modelCallErrorInfo } from "./failure.js";
-import { prepareModelTools } from "./tools.js";
+import { frameworkToolNames, prepareModelTools } from "./tools.js";
 import {
   executeInlineCalls,
   type InlineCallResults,
@@ -130,7 +142,9 @@ export class ModelCaller {
   private readonly attributionHeaders: Record<string, string> | undefined;
   private projectedMessages: HarnessModelMessage[];
   private turnMessages: readonly HarnessModelMessage[];
+  catalog: StepCatalog;
   request: RequestMessages;
+  private providerOptions: ReturnType<typeof stepReference>["providerOptions"];
   modelMessages: ModelMessage[] = [];
   requestEnvelopeTokens = 0;
   private system: string | readonly string[] = "";
@@ -152,10 +166,17 @@ export class ModelCaller {
     this.input = input;
 
     this.profile = resolveModelProfile(input.model, stepReference(step).promptCache);
+    const unreadable = unreadableCompactionWarning(
+      this.profile,
+      prompt.messages,
+      modelIdentity(input.model),
+    );
+    if (unreadable !== undefined) log.warn(unreadable, { sessionId: step.session.sessionId });
     this.attributionHeaders = buildGatewayAttributionHeaders(
       this.profile,
       step.config.runtimeIdentity,
     );
+    this.catalog = input.catalog;
     this.projectedMessages = input.projectedMessages;
     this.turnMessages = input.turnMessages;
     this.request = {
@@ -251,6 +272,7 @@ export class ModelCaller {
     if (this.acceptedOutput) {
       await step.apply(discardAttempt(step.view(), { ending: "retried", runId, usage }));
       this.acceptedOutput = false;
+      this.input.generation.discardAttempt();
       await this.input.newRun();
       return;
     }
@@ -303,8 +325,7 @@ export class ModelCaller {
   }
 
   private async buildRequest(): Promise<void> {
-    const { prompt, step } = this;
-    const { catalog } = this.input;
+    const { catalog, prompt, step } = this;
     const call = {
       skillCatalog: catalog.advertised.has(SKILL_TOOL_NAME) ? catalog.skills : undefined,
       currentInput: new Set(this.turnMessages),
@@ -320,11 +341,16 @@ export class ModelCaller {
           visibleSkillNotice(message, catalog.skills),
         ),
     });
+    const prepared = prepareNativeCompactionRequest(this.profile, {
+      messages: messages.view,
+      providerOptions: stepReference(step).providerOptions,
+    });
     this.request = {
       history: messages.record,
       historyState: messages.historyState,
-      nonSystemMessages: messages.view,
+      nonSystemMessages: prepared.messages,
     };
+    this.providerOptions = prepared.providerOptions;
   }
 
   private framing(options: ModelCallOptions, messages: readonly ModelMessage[]) {
@@ -344,14 +370,18 @@ export class ModelCaller {
   }
 
   private async prepare(options: ModelCallOptions): Promise<ToolSet> {
+    this.step.frameworkToolNames = frameworkToolNames(this.catalog);
     const tools = await prepareModelTools(this.step, {
-      catalog: this.input.catalog,
+      catalog: this.catalog,
       disabledProviderTools: options.disabledProviderTools,
       profile: this.profile,
     });
     await this.buildRequest();
     this.requestEnvelopeTokens = await estimateRequestEnvelope({
-      history: this.projectedMessages,
+      history: prepareNativeCompactionRequest(this.profile, {
+        messages: this.projectedMessages,
+        providerOptions: undefined,
+      }).messages,
       ...this.framing(options, this.request.nonSystemMessages),
       tools,
     });
@@ -385,6 +415,19 @@ export class ModelCaller {
     this.turnMessages =
       turnInput === undefined ? this.input.turnMessages : [...this.input.turnMessages, turnInput];
     this.projectedMessages = projectPrompt(prompt);
+    throwIfTurnAborted(step.config.abortSignal);
+    const conversation = validateHarnessModelMessages(withClientContext(prompt));
+    try {
+      await evaluateStepValues(
+        step,
+        { abortSignal: step.config.abortSignal, conversation },
+        { keepModel: true },
+      );
+      this.catalog = await stepCatalog(step);
+    } catch (error) {
+      this.compactionFailure = { error };
+      throw error;
+    }
     return await this.prepare(options);
   }
 
@@ -392,6 +435,8 @@ export class ModelCaller {
     const { step } = this;
     const { generation, model } = this.input;
     const tools = await this.compact(options, await this.prepare(options));
+    const reference = stepReference(step);
+    const requestReference = { ...reference, providerOptions: this.providerOptions };
     const attemptIndex = this.attemptIndex++;
     await this.input.startRun(attemptIndex);
     this.started = attemptIndex;
@@ -428,7 +473,7 @@ export class ModelCaller {
 
     const hooks = buildStepHooks({
       auth: step.ctx.get(AuthKey) ?? null,
-      model: stepReference(step),
+      model: requestReference,
       profile: this.profile,
       session: step.session,
     });
@@ -504,8 +549,8 @@ export class ModelCaller {
     stepResultPromise: Promise<HarnessStepResult>,
     telemetry: TelemetryOptions | undefined,
   ): Promise<HarnessStepResult> {
-    const { step } = this;
-    const { catalog, generation } = this.input;
+    const { catalog, step } = this;
+    const { generation } = this.input;
     const excludedActionToolNames = new Set([REPLY_TOOL_NAME]);
     const streamResult = await agent.stream({ abortSignal: generation.signal, messages });
     const publish: typeof step.publish = async (publication, published) => {
@@ -587,7 +632,7 @@ export class ModelCaller {
       publish: step.publish,
       telemetry: options.telemetry,
       toolCalls: (stepResult.toolCalls ?? []) as TypedToolCall<ToolSet>[],
-      tools: this.input.catalog,
+      tools: this.catalog,
     });
     throwIfTurnAborted(step.config.abortSignal);
     return results;
