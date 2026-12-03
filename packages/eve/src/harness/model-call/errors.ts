@@ -15,6 +15,10 @@ import {
 } from "#runtime/connections/scoped-authorization.js";
 
 const RESPONSE_BODY_SNIPPET_LIMIT = 1_000;
+const GENERIC_IMAGE_SUBJECT_RE =
+  /\b(?:invalid_image|image_too_large|image_parse_error|unsupported_image|(?:input_)?images?(?:_url)?)\b/i;
+const GENERIC_IMAGE_PROBLEM_RE =
+  /\b(?:invalid_image|image_too_large|image_parse_error|unsupported_image|dimensions?|size|pixels?|resolution|bytes?|too many images?|number of images?|maximum images?|limit|invalid|unsupported|not supported|format|(?:de|en)code|unreadable)\b/i;
 const API_ERROR_SUMMARY_LIMIT = 800;
 const GATEWAY_MODEL_REQUEST_REJECTED_MESSAGE =
   "AI Gateway rejected the model request before the agent produced a response.";
@@ -269,7 +273,13 @@ export function extractImageRejection(error: unknown): ImageRejection | undefine
   ]
     .filter((value): value is string => value !== undefined && value.length > 0)
     .join(" ");
-  return matchImageRejection(text);
+  const rejection = matchImageRejection(text);
+  if (rejection !== undefined) return rejection;
+  if (hasRetryableFlag(error) || summarizeKnownError(error) !== null) return undefined;
+  const message = signals.apiErrorMessage ?? readErrorMessage(error);
+  return GENERIC_IMAGE_SUBJECT_RE.test(message) && GENERIC_IMAGE_PROBLEM_RE.test(message)
+    ? { kind: "other" }
+    : undefined;
 }
 
 export function extractMaxOutputTokensRejection(

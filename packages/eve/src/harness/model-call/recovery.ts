@@ -21,6 +21,9 @@ export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 const MIN_MAX_OUTPUT_TOKENS = 4_096;
 const OUTPUT_WINDOW_HEADROOM_TOKENS = 4_096;
 
+const REJECTED_IMAGE_NOTE =
+  "The model provider rejected an image, so some images were replaced by their sandbox paths or omitted. Continue without viewing them, or resize or convert a sandbox copy if needed.";
+
 export function resolveMaxOutputTokens(
   contextWindowTokens: number | undefined,
   estimatedInputTokens: number,
@@ -112,7 +115,9 @@ export function recoverModelCall(
       return {
         ...options,
         disabledProviderTools: new Set(disabled),
-        extraSystemNote: buildDisabledToolNote(disabled),
+        extraSystemNote: options.extraSystemNote?.includes(REJECTED_IMAGE_NOTE)
+          ? appendNote(buildDisabledToolNote(disabled), REJECTED_IMAGE_NOTE)
+          : buildDisabledToolNote(disabled),
       };
     }
   }
@@ -139,6 +144,9 @@ export function recoverModelCall(
     });
     return {
       ...options,
+      extraSystemNote: options.extraSystemNote?.includes(REJECTED_IMAGE_NOTE)
+        ? options.extraSystemNote
+        : appendNote(options.extraSystemNote, REJECTED_IMAGE_NOTE),
       imageFallback,
     };
   }
@@ -157,6 +165,10 @@ export function recoverModelCall(
     retryReason: "empty-response",
     trailingUserNote: buildEmptyResponseNudge(error),
   };
+}
+
+function appendNote(base: string | undefined, note: string): string {
+  return base === undefined ? note : `${base}\n\n${note}`;
 }
 
 function buildDisabledToolNote(toolNames: readonly string[]): string {

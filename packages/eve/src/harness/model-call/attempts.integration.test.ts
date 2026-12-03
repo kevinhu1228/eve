@@ -517,7 +517,9 @@ describe("image rejection recovery", () => {
     const smallBytes = pngBytes(800, 600);
 
     const seenFileParts: number[] = [];
+    const prompts: string[] = [];
     const doStream = vi.fn<MockLanguageModelV3["doStream"]>(async (options) => {
+      prompts.push(JSON.stringify(options.prompt));
       const fileParts = options.prompt.flatMap((msg) =>
         Array.isArray(msg.content) ? msg.content.filter((part) => part.type === "file") : [],
       );
@@ -570,9 +572,11 @@ describe("image rejection recovery", () => {
       }),
     );
     expect(seenFileParts).toEqual([2, 1]);
+    expect(prompts[1]).toContain("rejected an image");
     expect(ctx.get(ModelMaxImageSideKey)).toEqual({ "anthropic/claude-sonnet-4": 3000 });
 
     await contextStorage.run(ctx, () => kernel(first.session, { message: "One more question." }));
     expect(seenFileParts).toEqual([2, 1, 1]);
+    expect(prompts[2]).not.toContain("rejected an image");
   });
 });

@@ -109,6 +109,19 @@ describe("recoverModelCall", () => {
     expect(recoverModelCall(manyImage3000, all, diagnostics)).toBeUndefined();
   });
 
+  it("tells the model once that images were reduced and keeps that note through other recoveries", () => {
+    const rejection = Object.assign(new Error("Image exceeds the size limit"), { statusCode: 413 });
+    const unverified = recoverModelCall(rejection, {}, diagnostics)!;
+    expect(unverified.extraSystemNote).toContain("rejected an image");
+
+    const all = recoverModelCall(rejection, unverified, diagnostics)!;
+    expect(all.extraSystemNote).toBe(unverified.extraSystemNote);
+
+    const disabled = recoverModelCall(includeRejection(), all, diagnostics)!;
+    expect(disabled.extraSystemNote).toContain("web_search");
+    expect(disabled.extraSystemNote).toContain("rejected an image");
+  });
+
   it("skips straight to omitting unverified images on an 8000px rejection and all images on count limits", () => {
     const singleImage8000 = Object.assign(
       new Error(
