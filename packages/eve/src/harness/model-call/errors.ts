@@ -3,6 +3,10 @@ import { isConnectionAuthorizationFailedError } from "#connections/errors.js";
 import type { JsonObject, JsonValue } from "#shared/json.js";
 import { toError, toErrorMessage, walkCauseChain } from "#shared/errors.js";
 import { summarizeKnownError, type SemanticErrorSummary } from "#harness/semantic-errors/index.js";
+import {
+  type ImageRejection,
+  matchImageRejection,
+} from "#harness/semantic-errors/rules/model-provider.js";
 import { isTurnCancellation } from "#harness/turn-cancellation.js";
 import {
   isScopedAuthorizationRequiredError,
@@ -251,6 +255,21 @@ function readErrorMessage(error: unknown): string {
     return error.message;
   }
   return "";
+}
+
+export function extractImageRejection(error: unknown): ImageRejection | undefined {
+  const signals = readModelCallErrorSignals(error);
+  const status = signals.statusCode ?? signals.upstreamStatusCode;
+  if (status !== 400 && status !== 413 && status !== 422) return undefined;
+  const text = [
+    error instanceof Error ? error.message : undefined,
+    signals.apiErrorMessage,
+    signals.upstreamMessage,
+    signals.responseBodySnippet,
+  ]
+    .filter((value): value is string => value !== undefined && value.length > 0)
+    .join(" ");
+  return matchImageRejection(text);
 }
 
 export function extractMaxOutputTokensRejection(

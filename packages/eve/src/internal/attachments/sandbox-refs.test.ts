@@ -156,22 +156,34 @@ describe("isSandboxRefUrl", () => {
 });
 
 describe("inlinesSandboxRefAsBytes", () => {
-  const image = (width: number, height: number): SandboxRef => ({
-    height,
+  const image = (width?: number, height?: number): SandboxRef => ({
+    ...(height !== undefined && { height }),
     mediaType: "image/png",
     path: "/workspace/frame.png",
     size: 1024,
-    width,
+    ...(width !== undefined && { width }),
   });
 
-  it("inlines images up to 3000 px per side", () => {
-    expect(inlinesSandboxRefAsBytes(image(3000, 3000))).toBe(true);
+  it("inlines images up to 8000 px by default, including Retina screenshots", () => {
+    expect(inlinesSandboxRefAsBytes(image(3456, 2234))).toBe(true);
+    expect(inlinesSandboxRefAsBytes(image(8000, 8000))).toBe(true);
+    expect(inlinesSandboxRefAsBytes(image(8001, 10))).toBe(false);
   });
 
-  it.each([
-    [3456, 2234],
-    [1080, 3001],
-  ])("keeps a %ix%i image as a label", (width, height) => {
-    expect(inlinesSandboxRefAsBytes(image(width, height))).toBe(false);
+  it("applies a narrowed maxImageSidePx cap and rejects images without dimensions under it", () => {
+    expect(inlinesSandboxRefAsBytes(image(3000, 3000), { maxImageSidePx: 3000 })).toBe(true);
+    expect(inlinesSandboxRefAsBytes(image(3456, 2234), { maxImageSidePx: 3000 })).toBe(false);
+    expect(inlinesSandboxRefAsBytes(image(1080, 3001), { maxImageSidePx: 3000 })).toBe(false);
+    expect(inlinesSandboxRefAsBytes(image(), { maxImageSidePx: 3000 })).toBe(false);
+  });
+
+  it("omits only images when omitImages is true, leaving PDFs inlined", () => {
+    expect(inlinesSandboxRefAsBytes(image(100, 100), { omitImages: true })).toBe(false);
+    expect(
+      inlinesSandboxRefAsBytes(
+        { mediaType: "application/pdf", path: "/workspace/doc.pdf", size: 1024 },
+        { omitImages: true },
+      ),
+    ).toBe(true);
   });
 });

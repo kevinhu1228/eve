@@ -149,22 +149,39 @@ export async function stageToolResultMedia<T extends ModelMessage>(
   );
 }
 
+export interface ImageHydrationOptions {
+  readonly maxImageSidePx?: number;
+  readonly omitImages?: "unverified" | "all";
+}
+
 export async function hydrateSandboxAttachments(
   input: readonly ModelMessage[],
+  options?: ImageHydrationOptions,
 ): Promise<ModelMessage[]> {
   const messages = replaceUnresolvedFileParts(input);
-  if (!messagesContainSandboxRef(messages)) {
+  const omitUnverified = options?.omitImages !== undefined;
+  const hasSandboxRefs = messagesContainSandboxRef(messages);
+  if (!hasSandboxRefs && !omitUnverified) {
     return messages;
   }
 
-  const context = loadContext();
-  const read = sandboxRefReader(context.get(SandboxKey), context.get(SessionIdKey));
+  let read: SandboxRefReader | undefined;
+  const readRef: SandboxRefReader = async (ref) => {
+    if (read === undefined) {
+      const context = loadContext();
+      read = sandboxRefReader(context.get(SandboxKey), context.get(SessionIdKey));
+    }
+    return read(ref);
+  };
   return Promise.all(
     messages.map(async (message) => {
-      if (!messageContainsSandboxRef(message)) {
+      if (
+        !messageContainsSandboxRef(message) &&
+        !(omitUnverified && messageContainsImage(message))
+      ) {
         return message;
       }
-      const content = await hydrateMessageContent(message.content, read);
+      const content = await hydrateMessageContent(message.content, readRef, options);
       return { ...message, content } as ModelMessage;
     }),
   );
@@ -330,16 +347,28 @@ function isSandboxRefFilePart(part: unknown): part is FilePart {
   );
 }
 
-async function hydrateMessageContent(content: unknown, read: SandboxRefReader): Promise<unknown> {
+async function hydrateMessageContent(
+  content: unknown,
+  read: SandboxRefReader,
+  options?: ImageHydrationOptions,
+): Promise<unknown> {
   if (!Array.isArray(content)) {
     return content;
   }
+  const omitUnverified = options?.omitImages !== undefined;
+  const inlineOptions =
+    options === undefined
+      ? undefined
+      : {
+          ...(options.maxImageSidePx !== undefined && { maxImageSidePx: options.maxImageSidePx }),
+          ...(options.omitImages === "all" && { omitImages: true }),
+        };
   const hydrated = await Promise.all(
     content.map(async (part): Promise<unknown[]> => {
       if (isSandboxRefFilePart(part)) {
         const ref = decodeSandboxRef(part.data as URL);
         const label = renderSandboxRefAsTextPart(ref);
-        if (!inlinesSandboxRefAsBytes(ref)) {
+        if (!inlinesSandboxRefAsBytes(ref, inlineOptions)) {
           return [label];
         }
         const bytes = await read(ref);
@@ -347,9 +376,14 @@ async function hydrateMessageContent(content: unknown, read: SandboxRefReader): 
           ? [renderMissingSandboxRef(ref)]
           : [label, { ...part, data: bytes, mediaType: ref.mediaType }];
       }
+      if (omitUnverified && isNonSandboxImagePart(part)) {
+        return [renderOmittedImagePart(part)];
+      }
       if ((part as { type?: unknown }).type === "tool-result") {
         const toolResult = part as ToolResultPart;
-        return [{ ...toolResult, output: await hydrateToolOutput(toolResult.output, read) }];
+        return [
+          { ...toolResult, output: await hydrateToolOutput(toolResult.output, read, options) },
+        ];
       }
       return [part];
     }),
@@ -360,25 +394,99 @@ async function hydrateMessageContent(content: unknown, read: SandboxRefReader): 
 async function hydrateToolOutput(
   output: ToolResultOutput,
   read: SandboxRefReader,
+  options?: ImageHydrationOptions,
 ): Promise<ToolResultOutput> {
-  if (output.type !== "content" || !output.value.some(isToolOutputRefFile)) {
+  const omitUnverified = options?.omitImages !== undefined;
+  if (
+    output.type !== "content" ||
+    (!output.value.some(isToolOutputRefFile) &&
+      !(omitUnverified && output.value.some(isNonSandboxToolOutputImage)))
+  ) {
     return output;
   }
+  const inlineOptions =
+    options === undefined
+      ? undefined
+      : {
+          ...(options.maxImageSidePx !== undefined && { maxImageSidePx: options.maxImageSidePx }),
+          ...(options.omitImages === "all" && { omitImages: true }),
+        };
   const value = await Promise.all(
     output.value.map(async (part): Promise<ToolOutputContentPart[]> => {
-      if (!isToolOutputRefFile(part) || part.data.type !== "url") return [part];
-      const ref = decodeSandboxRef(part.data.url);
-      const label = renderSandboxRefAsTextPart(ref);
-      if (!inlinesSandboxRefAsBytes(ref)) return [label];
-      const bytes = await read(ref);
-      if (bytes === null) return [renderMissingSandboxRef(ref)];
-      return [
-        label,
-        { ...part, data: { data: Buffer.from(bytes).toString("base64"), type: "data" } },
-      ];
+      if (isToolOutputRefFile(part) && part.data.type === "url") {
+        const ref = decodeSandboxRef(part.data.url);
+        const label = renderSandboxRefAsTextPart(ref);
+        if (!inlinesSandboxRefAsBytes(ref, inlineOptions)) return [label];
+        const bytes = await read(ref);
+        if (bytes === null) return [renderMissingSandboxRef(ref)];
+        return [
+          label,
+          { ...part, data: { data: Buffer.from(bytes).toString("base64"), type: "data" } },
+        ];
+      }
+      if (omitUnverified && isNonSandboxToolOutputImage(part)) {
+        return [renderOmittedToolImagePart(part)];
+      }
+      return [part];
     }),
   );
   return { ...output, value: value.flat() };
+}
+
+function isImageMediaType(mediaType: unknown): boolean {
+  return typeof mediaType === "string" && mediaType.toLowerCase().startsWith("image/");
+}
+
+function isNonSandboxImagePart(part: unknown): boolean {
+  if (part === null || typeof part !== "object") return false;
+  const candidate = part as { data?: unknown; mediaType?: unknown; type?: unknown };
+  if (candidate.type === "image") return true;
+  return (
+    candidate.type === "file" &&
+    !isSandboxRefUrl(candidate.data) &&
+    isImageMediaType(candidate.mediaType)
+  );
+}
+
+function isNonSandboxToolOutputImage(part: ToolOutputContentPart): boolean {
+  const candidate = part as { mediaType?: unknown; type?: string };
+  if (candidate.type === "image-data" || candidate.type === "image-url") return true;
+  if (candidate.type === "media") return isImageMediaType(candidate.mediaType);
+  return part.type === "file" && isImageMediaType(part.mediaType) && !isToolOutputRefFile(part);
+}
+
+function messageContainsImage(message: ModelMessage): boolean {
+  if (!Array.isArray(message.content)) return false;
+  for (const part of message.content) {
+    if (isNonSandboxImagePart(part)) return true;
+    if (
+      part.type === "tool-result" &&
+      contentOutputParts(part.output).some(isNonSandboxToolOutputImage)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function renderOmittedImagePart(part: unknown): TextPart {
+  const candidate = part as { filename?: unknown; mediaType?: unknown };
+  const name =
+    typeof candidate.filename === "string" && candidate.filename.trim().length > 0
+      ? candidate.filename.trim()
+      : "file";
+  const mediaType =
+    typeof candidate.mediaType === "string" && candidate.mediaType.length > 0
+      ? candidate.mediaType
+      : "image";
+  return {
+    text: `Omitted image ${name} (${mediaType}): rejected by the model provider.`,
+    type: "text",
+  };
+}
+
+function renderOmittedToolImagePart(part: ToolOutputContentPart): ToolOutputContentPart {
+  return renderOmittedImagePart(part);
 }
 
 async function readSandboxRefBytes(

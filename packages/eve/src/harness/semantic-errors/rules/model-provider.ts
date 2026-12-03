@@ -2,11 +2,46 @@ import {
   allOf,
   anyOf,
   codeIs,
+  type LinkPredicate,
   messageMatches,
   nameIs,
   type SemanticErrorRule,
   statusCodeIs,
 } from "../rule.js";
+
+export interface ImageRejection {
+  readonly kind: "dimensions" | "too-many" | "other";
+  readonly maxSidePx?: number;
+}
+
+const IMAGE_DIMENSIONS_RE = /image\s+dimensions?\s+exceed\b/i;
+const IMAGE_LIMIT_PIXELS_RE =
+  /(?:max(?:imum)?(?:\s+allowed)?(?:\s+size)?(?:\s+for\s+[\w\s-]+)?\s*[:(]\s*|exceeds?\s+|<=?\s*|at\s+most\s+|limit(?:\s+of)?\s*:?\s*)(\d[\d,]*)\s*pixels?\b/i;
+const IMAGE_COUNT_RE =
+  /at\s+most\s+\d+\s+image\s+blocks?\b|too\s+many\s+images?\b|maximum\s+(?:number\s+of\s+)?images?\b/i;
+const IMAGE_OTHER_RE =
+  /image\s+exceeds\s+\d+(?:\.\d+)?\s*(?:MB|MiB|KB|KiB|bytes?)\s+maximum|\b(?:could\s+not\s+process\s+image|invalid\s+image(?:\s+data)?|image\s+is\s+corrupt)\b/i;
+
+export function matchImageRejection(text: string): ImageRejection | undefined {
+  const dimensions = IMAGE_DIMENSIONS_RE.exec(text);
+  if (dimensions !== null) {
+    const tail = text.slice(dimensions.index);
+    const limit = IMAGE_LIMIT_PIXELS_RE.exec(tail);
+    const parsed = limit?.[1] !== undefined ? Number(limit[1].replaceAll(",", "")) : Number.NaN;
+    return {
+      kind: "dimensions",
+      ...(Number.isInteger(parsed) && parsed > 0 && { maxSidePx: parsed }),
+    };
+  }
+  if (IMAGE_COUNT_RE.test(text)) return { kind: "too-many" };
+  if (IMAGE_OTHER_RE.test(text)) return { kind: "other" };
+  return undefined;
+}
+
+const isImageRejectionLink: LinkPredicate = (link) =>
+  (link.statusCode === 400 || link.statusCode === 413 || link.statusCode === 422) &&
+  (matchImageRejection(link.message) !== undefined ||
+    (link.bodyMessage !== undefined && matchImageRejection(link.bodyMessage) !== undefined));
 
 const isContextOverflowLink = anyOf(
   codeIs("context_length_exceeded"),
@@ -26,6 +61,14 @@ export const MODEL_PROVIDER_RULES: readonly SemanticErrorRule[] = [
     when: isContextOverflowLink,
     message: "The request exceeds the model's context window.",
     hint: "Send a shorter message or start a new session. If this repeats, lower `compaction.threshold` in `agent.ts` so compaction runs sooner, or shorten the agent's instructions, tools, or memory.",
+  },
+  {
+    id: "model-image-rejected",
+    name: "Model provider rejected image input",
+    tags: ["model-provider", "recoverable"],
+    when: isImageRejectionLink,
+    message: "The model provider rejected one or more images in the request.",
+    hint: "Resize or remove the image and try again.",
   },
   {
     id: "model-provider-api-key-missing",

@@ -2,6 +2,6 @@
 "eve": patch
 ---
 
-Prevent oversized inline images from breaking Anthropic sessions with more than 20 images.
+Recover automatically when a model provider rejects oversized or invalid images in a request instead of terminating the session.
 
-Anthropic rejects any image over 3000 pixels per side in a request with more than 20 images, including images resent from history, so a single large screenshot early in a session made every later model call fail. Images now reach the model as bytes only up to 3000 pixels per side, down from 8000. Larger images, including ones already in a session's history, reach the model as their `Attached file <path>` label, and `read_file` asks the agent to resize them in the sandbox first. Claude downscales images above 2576 pixels anyway, so the lower cap costs no detail on Claude models.
+When a provider rejects an image-bearing request (for example Anthropic's 3000-pixel per-side limit on requests with more than 20 images, oversized `toolOutputPart.fileUrl` images, or image-count limits), eve retries the step with reduced inline images: sandbox-staged images over the reported pixel limit fall back to their `Attached file <path>` label while smaller images stay inlined, and unverified or remaining images degrade to text notes if the rejection persists. The learned per-model pixel cap is cached on the session for subsequent steps, keeping the global 8000-pixel inline cap intact for providers and sessions that do not hit the limit.

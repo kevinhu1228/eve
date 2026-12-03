@@ -6,6 +6,7 @@ import {
   ContentFilteredModelResponseError,
   describeModelCallError,
   EmptyModelResponseError,
+  extractImageRejection,
   extractModelCallErrorDetails,
   extractUnsupportedProviderToolTypes,
   isNoOutputGeneratedError,
@@ -1217,5 +1218,67 @@ describe("extractModelCallErrorDetails", () => {
       upstreamStatusCode: 400,
       upstreamType: "invalid_request_error",
     });
+  });
+});
+
+describe("extractImageRejection", () => {
+  it.each([
+    {
+      expected: { kind: "dimensions", maxSidePx: 3000 },
+      message:
+        "messages.4.content.1.image: image dimensions exceed max allowed size for many-image requests: 3000 pixels",
+      title: "Anthropic many-image 3000px limit",
+    },
+    {
+      expected: { kind: "dimensions", maxSidePx: 2000 },
+      message:
+        "messages.12.content.0.image: image dimensions exceed max allowed size for many-image requests: 2000 pixels",
+      title: "Anthropic many-image 2000px limit",
+    },
+    {
+      expected: { kind: "dimensions", maxSidePx: 8000 },
+      message: "messages.0.content.0.image: image dimensions exceed max allowed size: 8000 pixels",
+      title: "Anthropic single-image 8000px limit",
+    },
+    {
+      expected: { kind: "too-many" },
+      message: "At most 100 image blocks may be provided.",
+      title: "Anthropic image count limit",
+    },
+    {
+      expected: { kind: "other" },
+      message:
+        "messages.0.content.0.image: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes",
+      title: "Anthropic image byte-size limit",
+    },
+    {
+      expected: { kind: "other" },
+      message: "messages.0.content.0.image: Could not process image",
+      title: "unreadable image payload",
+    },
+  ])("extracts and classifies $title as recoverable", ({ expected, message }) => {
+    const responseBody = JSON.stringify({
+      error: { message, type: "invalid_request_error" },
+      type: "error",
+    });
+    const error = directApiCallError({
+      message: "Bad Request",
+      responseBody,
+      statusCode: 400,
+    });
+    expect(extractImageRejection(error)).toEqual(expected);
+    expect(classifyModelCallError(error)).toBe("recoverable");
+  });
+
+  it("ignores unrelated 400 invalid_request_error responses", () => {
+    const error = directApiCallError({
+      message: "messages.0.content: expected string",
+      responseBody: JSON.stringify({
+        error: { message: "messages.0.content: expected string", type: "invalid_request_error" },
+      }),
+      statusCode: 400,
+    });
+    expect(extractImageRejection(error)).toBeUndefined();
+    expect(classifyModelCallError(error)).toBe("terminal");
   });
 });

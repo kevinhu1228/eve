@@ -12,7 +12,7 @@ const METADATA_QUERY_KEYS = ["width", "height", "pages"] as const;
 
 const INLINE_IMAGE_MAX_BYTES = 3 * 1024 * 1024;
 
-const INLINE_IMAGE_MAX_SIDE_PX = 3000;
+export const INLINE_IMAGE_MAX_SIDE_PX = 8000;
 
 const INLINE_PDF_MAX_BYTES = 20 * 1024 * 1024;
 
@@ -86,12 +86,23 @@ export function decodeSandboxRef(value: URL | string): SandboxRef {
   return ref;
 }
 
-export function inlinesSandboxRefAsBytes(ref: SandboxRef): boolean {
+export function inlinesSandboxRefAsBytes(
+  ref: SandboxRef,
+  options?: { readonly maxImageSidePx?: number; readonly omitImages?: boolean },
+): boolean {
   if (INLINE_IMAGE_MEDIA_TYPES.has(ref.mediaType)) {
+    if (options?.omitImages === true) return false;
+    if (ref.size > INLINE_IMAGE_MAX_BYTES) return false;
+    if (options?.maxImageSidePx !== undefined) {
+      return (
+        ref.width !== undefined &&
+        ref.height !== undefined &&
+        ref.width <= options.maxImageSidePx &&
+        ref.height <= options.maxImageSidePx
+      );
+    }
     return (
-      ref.size <= INLINE_IMAGE_MAX_BYTES &&
-      (ref.width ?? 0) <= INLINE_IMAGE_MAX_SIDE_PX &&
-      (ref.height ?? 0) <= INLINE_IMAGE_MAX_SIDE_PX
+      (ref.width ?? 0) <= INLINE_IMAGE_MAX_SIDE_PX && (ref.height ?? 0) <= INLINE_IMAGE_MAX_SIDE_PX
     );
   }
   if (ref.mediaType === "application/pdf") return ref.size <= INLINE_PDF_MAX_BYTES;

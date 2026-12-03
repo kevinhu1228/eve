@@ -15,6 +15,7 @@ import {
   AuthKey,
   DisabledProviderToolsKey,
   HistoryStateKey,
+  ModelMaxImageSideKey,
   ModelMaxOutputTokensKey,
 } from "#context/keys.js";
 import type { StepCatalog } from "#execution/catalog/step-catalog.js";
@@ -22,6 +23,7 @@ import { visibleSkillNotice } from "#execution/skills/instructions.js";
 import { workingTaskIds } from "#execution/tasks/model-step.js";
 import {
   hydrateSandboxAttachments,
+  type ImageHydrationOptions,
   moveToolResultFilesToUserMessages,
 } from "#harness/attachment-staging.js";
 import { emitStreamContent } from "#harness/emission.js";
@@ -118,6 +120,7 @@ export interface ModelCallOptions {
   readonly disabledProviderTools?: ReadonlySet<string>;
   readonly emptyResponseAttempts?: number;
   readonly extraSystemNote?: string;
+  readonly imageFallback?: ImageHydrationOptions;
   readonly maxOutputTokensOverride?: number | null;
   readonly reasoningOverride?: AgentReasoningDefinition;
   readonly retryReason?: "empty-response";
@@ -189,10 +192,14 @@ export class ModelCaller {
   async call(): Promise<HarnessStepResult> {
     const modelId = stepReference(this.step).id;
     const cachedDisabled = this.step.ctx.get(DisabledProviderToolsKey)?.[modelId];
+    const cachedMaxImageSide = this.step.ctx.get(ModelMaxImageSideKey)?.[modelId];
     const cachedMaxOutput = this.step.ctx.get(ModelMaxOutputTokensKey)?.[modelId];
     let options: ModelCallOptions = {
       ...(cachedDisabled !== undefined &&
         cachedDisabled.length > 0 && { disabledProviderTools: new Set(cachedDisabled) }),
+      ...(cachedMaxImageSide !== undefined && {
+        imageFallback: { maxImageSidePx: cachedMaxImageSide },
+      }),
       ...(cachedMaxOutput !== undefined && { maxOutputTokensOverride: cachedMaxOutput }),
     };
     const diagnostics = {
@@ -254,6 +261,16 @@ export class ModelCaller {
           this.step.ctx.set(ModelMaxOutputTokensKey, {
             ...previous,
             [modelId]: recovery.maxOutputTokensOverride,
+          });
+        }
+        if (
+          recovery.imageFallback?.maxImageSidePx !== undefined &&
+          recovery.imageFallback.maxImageSidePx !== options.imageFallback?.maxImageSidePx
+        ) {
+          const previous = this.step.ctx.get(ModelMaxImageSideKey) ?? {};
+          this.step.ctx.set(ModelMaxImageSideKey, {
+            ...previous,
+            [modelId]: recovery.imageFallback.maxImageSidePx,
           });
         }
         await this.prepareRetry(error);
@@ -446,7 +463,10 @@ export class ModelCaller {
         (estimateTokens(this.request.history) - estimateTokens(this.prompt.messages)),
     );
     generation.begin();
-    this.modelMessages = await hydrateSandboxAttachments(this.request.nonSystemMessages);
+    this.modelMessages = await hydrateSandboxAttachments(
+      this.request.nonSystemMessages,
+      options.imageFallback,
+    );
     if (this.profile.filesOutsideToolResults) {
       this.modelMessages = moveToolResultFilesToUserMessages(this.modelMessages);
     }

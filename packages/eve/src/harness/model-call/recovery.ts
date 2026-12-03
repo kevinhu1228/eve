@@ -1,6 +1,9 @@
 import { createLogger } from "#internal/logging.js";
+import type { ImageHydrationOptions } from "#harness/attachment-staging.js";
+import { INLINE_IMAGE_MAX_SIDE_PX } from "#internal/attachments/sandbox-refs.js";
 import {
   EmptyModelResponseError,
+  extractImageRejection,
   extractMaxOutputTokensRejection,
   extractUnsupportedProviderToolTypes,
   isNoOutputGeneratedError,
@@ -61,6 +64,28 @@ export function nextMaxOutputTokensOverride(
   };
 }
 
+export function nextImageFallback(
+  error: unknown,
+  current: ImageHydrationOptions | undefined,
+): ImageHydrationOptions | undefined {
+  if (current?.omitImages === "all") return undefined;
+  const rejection = extractImageRejection(error);
+  if (rejection === undefined) return undefined;
+  if (rejection.kind === "too-many") {
+    return { ...current, omitImages: "all" };
+  }
+  if (rejection.kind === "dimensions" && rejection.maxSidePx !== undefined) {
+    const currentCap = current?.maxImageSidePx ?? INLINE_IMAGE_MAX_SIDE_PX;
+    if (rejection.maxSidePx < currentCap) {
+      return { ...current, maxImageSidePx: rejection.maxSidePx };
+    }
+  }
+  if (current?.omitImages === undefined) {
+    return { ...current, omitImages: "unverified" };
+  }
+  return { ...current, omitImages: "all" };
+}
+
 export function recoverModelCall(
   error: unknown,
   options: ModelCallOptions,
@@ -104,6 +129,17 @@ export function recoverModelCall(
     return {
       ...options,
       maxOutputTokensOverride: maxOutputAdjustment.next,
+    };
+  }
+  const imageFallback = nextImageFallback(error, options.imageFallback);
+  if (imageFallback !== undefined) {
+    log.warn("provider rejected image input; retrying step with reduced inline images", {
+      ...diagnostics,
+      ...imageFallback,
+    });
+    return {
+      ...options,
+      imageFallback,
     };
   }
   if (!(error instanceof EmptyModelResponseError)) return undefined;
