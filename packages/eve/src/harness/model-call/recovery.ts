@@ -116,7 +116,7 @@ export function recoverModelCall(
         ...options,
         disabledProviderTools: new Set(disabled),
         extraSystemNote: options.extraSystemNote?.includes(REJECTED_IMAGE_NOTE)
-          ? appendNote(buildDisabledToolNote(disabled), REJECTED_IMAGE_NOTE)
+          ? withRejectedImageNote(buildDisabledToolNote(disabled))
           : buildDisabledToolNote(disabled),
       };
     }
@@ -144,9 +144,7 @@ export function recoverModelCall(
     });
     return {
       ...options,
-      extraSystemNote: options.extraSystemNote?.includes(REJECTED_IMAGE_NOTE)
-        ? options.extraSystemNote
-        : appendNote(options.extraSystemNote, REJECTED_IMAGE_NOTE),
+      extraSystemNote: withRejectedImageNote(options.extraSystemNote),
       imageFallback,
     };
   }
@@ -167,8 +165,9 @@ export function recoverModelCall(
   };
 }
 
-function appendNote(base: string | undefined, note: string): string {
-  return base === undefined ? note : `${base}\n\n${note}`;
+function withRejectedImageNote(note: string | undefined): string {
+  if (note === undefined) return REJECTED_IMAGE_NOTE;
+  return note.includes(REJECTED_IMAGE_NOTE) ? note : `${note}\n\n${REJECTED_IMAGE_NOTE}`;
 }
 
 function buildDisabledToolNote(toolNames: readonly string[]): string {
