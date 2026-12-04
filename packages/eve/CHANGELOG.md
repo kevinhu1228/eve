@@ -1,5 +1,16 @@
 # eve
 
+## 1.9.1
+
+Released 2026-12-04 · [Compare with 1.9.0](https://github.com/vercel/eve/compare/eve%401.9.0...eve%401.9.1)
+
+### Features
+
+- Mount the `eve dev` terminal UI immediately while local discovery and compilation run in the background, and defer heavy `ai`, `zod`, and harness imports until needed. ([#7320](https://github.com/vercel/eve/pull/7320))
+- Add `eve add connection/exa` to connect Exa's hosted MCP server with Vercel Connect user OAuth scoped to `web_search_exa` and `web_fetch_exa`. ([#7311](https://github.com/vercel/eve/pull/7311))
+- Add `eve add channel/chat-sdk-inkbox` to receive and reply to Inkbox email, SMS/MMS, iMessage, Slack, and post-call follow-up conversations through the Chat SDK channel. ([#7304](https://github.com/vercel/eve/pull/7304))
+- Add `eve add connection/inkbox` to connect Inkbox's hosted MCP server with Vercel Connect user OAuth and an approval boundary for outbound tools. ([#7303](https://github.com/vercel/eve/pull/7303))
+
 ## 1.9.0
 
 Released 2026-12-04 · [Compare with 1.8.0](https://github.com/vercel/eve/compare/eve%401.8.0...eve%401.9.0)
