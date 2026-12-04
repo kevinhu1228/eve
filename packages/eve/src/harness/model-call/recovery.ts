@@ -1,9 +1,6 @@
 import { createLogger } from "#internal/logging.js";
-import type { ImageHydrationOptions } from "#harness/attachment-staging.js";
-import { INLINE_IMAGE_MAX_SIDE_PX } from "#internal/attachments/sandbox-refs.js";
 import {
   EmptyModelResponseError,
-  extractImageRejection,
   extractMaxOutputTokensRejection,
   extractUnsupportedProviderToolTypes,
   isNoOutputGeneratedError,
@@ -20,9 +17,6 @@ const MAX_EMPTY_RESPONSE_RETRIES = 3;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 32_768;
 const MIN_MAX_OUTPUT_TOKENS = 4_096;
 const OUTPUT_WINDOW_HEADROOM_TOKENS = 4_096;
-
-const REJECTED_IMAGE_NOTE =
-  "The model provider rejected an image, so some images were replaced by their sandbox paths or omitted. Continue without viewing them, or resize or convert a sandbox copy if needed.";
 
 export function resolveMaxOutputTokens(
   contextWindowTokens: number | undefined,
@@ -67,28 +61,6 @@ export function nextMaxOutputTokensOverride(
   };
 }
 
-export function nextImageFallback(
-  error: unknown,
-  current: ImageHydrationOptions | undefined,
-): ImageHydrationOptions | undefined {
-  if (current?.omitImages === "all") return undefined;
-  const rejection = extractImageRejection(error);
-  if (rejection === undefined) return undefined;
-  if (rejection.kind === "too-many") {
-    return { ...current, omitImages: "all" };
-  }
-  if (rejection.kind === "dimensions" && rejection.maxSidePx !== undefined) {
-    const currentCap = current?.maxImageSidePx ?? INLINE_IMAGE_MAX_SIDE_PX;
-    if (rejection.maxSidePx < currentCap) {
-      return { ...current, maxImageSidePx: rejection.maxSidePx };
-    }
-  }
-  if (current?.omitImages === undefined) {
-    return { ...current, omitImages: "unverified" };
-  }
-  return { ...current, omitImages: "all" };
-}
-
 export function recoverModelCall(
   error: unknown,
   options: ModelCallOptions,
@@ -115,9 +87,7 @@ export function recoverModelCall(
       return {
         ...options,
         disabledProviderTools: new Set(disabled),
-        extraSystemNote: options.extraSystemNote?.includes(REJECTED_IMAGE_NOTE)
-          ? withRejectedImageNote(buildDisabledToolNote(disabled))
-          : buildDisabledToolNote(disabled),
+        extraSystemNote: buildDisabledToolNote(disabled),
       };
     }
   }
@@ -136,18 +106,6 @@ export function recoverModelCall(
       maxOutputTokensOverride: maxOutputAdjustment.next,
     };
   }
-  const imageFallback = nextImageFallback(error, options.imageFallback);
-  if (imageFallback !== undefined) {
-    log.warn("provider rejected image input; retrying step with reduced inline images", {
-      ...diagnostics,
-      ...imageFallback,
-    });
-    return {
-      ...options,
-      extraSystemNote: withRejectedImageNote(options.extraSystemNote),
-      imageFallback,
-    };
-  }
   if (!(error instanceof EmptyModelResponseError)) return undefined;
   const attempts = options.emptyResponseAttempts ?? 0;
   if (attempts >= MAX_EMPTY_RESPONSE_RETRIES) return undefined;
@@ -163,11 +121,6 @@ export function recoverModelCall(
     retryReason: "empty-response",
     trailingUserNote: buildEmptyResponseNudge(error),
   };
-}
-
-function withRejectedImageNote(note: string | undefined): string {
-  if (note === undefined) return REJECTED_IMAGE_NOTE;
-  return note.includes(REJECTED_IMAGE_NOTE) ? note : `${note}\n\n${REJECTED_IMAGE_NOTE}`;
 }
 
 function buildDisabledToolNote(toolNames: readonly string[]): string {

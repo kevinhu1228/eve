@@ -6,9 +6,9 @@ import {
   ContentFilteredModelResponseError,
   describeModelCallError,
   EmptyModelResponseError,
-  extractImageRejection,
   extractModelCallErrorDetails,
   extractUnsupportedProviderToolTypes,
+  isImageRejectionError,
   isNoOutputGeneratedError,
   ModelStreamStalledError,
   normalizeModelStreamError,
@@ -1221,42 +1221,31 @@ describe("extractModelCallErrorDetails", () => {
   });
 });
 
-describe("extractImageRejection", () => {
+describe("isImageRejectionError", () => {
   it.each([
     {
-      expected: { kind: "dimensions", maxSidePx: 3000 },
       message:
         "messages.4.content.1.image: image dimensions exceed max allowed size for many-image requests: 3000 pixels",
-      title: "Anthropic many-image 3000px limit",
+      title: "Anthropic many-image pixel limit",
     },
     {
-      expected: { kind: "dimensions", maxSidePx: 2000 },
-      message:
-        "messages.12.content.0.image: image dimensions exceed max allowed size for many-image requests: 2000 pixels",
-      title: "Anthropic many-image 2000px limit",
-    },
-    {
-      expected: { kind: "dimensions", maxSidePx: 8000 },
       message: "messages.0.content.0.image: image dimensions exceed max allowed size: 8000 pixels",
-      title: "Anthropic single-image 8000px limit",
+      title: "Anthropic single-image pixel limit",
     },
     {
-      expected: { kind: "too-many" },
       message: "At most 100 image blocks may be provided.",
       title: "Anthropic image count limit",
     },
     {
-      expected: { kind: "other" },
       message:
         "messages.0.content.0.image: image exceeds 5 MB maximum: 6291456 bytes > 5242880 bytes",
       title: "Anthropic image byte-size limit",
     },
     {
-      expected: { kind: "other" },
       message: "messages.0.content.0.image: Could not process image",
       title: "unreadable image payload",
     },
-  ])("extracts and classifies $title as recoverable", ({ expected, message }) => {
+  ])("recognizes $title as a recoverable image rejection", ({ message }) => {
     const responseBody = JSON.stringify({
       error: { message, type: "invalid_request_error" },
       type: "error",
@@ -1266,11 +1255,11 @@ describe("extractImageRejection", () => {
       responseBody,
       statusCode: 400,
     });
-    expect(extractImageRejection(error)).toEqual(expected);
+    expect(isImageRejectionError(error)).toBe(true);
     expect(classifyModelCallError(error)).toBe("recoverable");
   });
 
-  it("reads the pixel limit from a Gateway-wrapped Anthropic rejection", () => {
+  it("recognizes a Gateway-wrapped Anthropic rejection", () => {
     const message =
       "messages.10.content.3.image.source.base64.data: At least one of the image dimensions exceed max allowed size for many-image requests: 3000 pixels";
     const upstream = new APICallError({
@@ -1284,12 +1273,12 @@ describe("extractImageRejection", () => {
       name: "GatewayInvalidRequestError",
       statusCode: 400,
     });
-    expect(extractImageRejection(error)).toEqual({ kind: "dimensions", maxSidePx: 3000 });
+    expect(isImageRejectionError(error)).toBe(true);
   });
 
-  it("recognizes provider-neutral image rejections as other", () => {
+  it("recognizes provider-neutral image rejections", () => {
     const error = directApiCallError({ message: "Invalid image_url format", statusCode: 422 });
-    expect(extractImageRejection(error)).toEqual({ kind: "other" });
+    expect(isImageRejectionError(error)).toBe(true);
   });
 
   it("does not treat a policy refusal mentioning an image as an image rejection", () => {
@@ -1298,7 +1287,7 @@ describe("extractImageRejection", () => {
       data: { error: { ...cyberPolicyBody, message } },
       statusCode: 400,
     });
-    expect(extractImageRejection(error)).toBeUndefined();
+    expect(isImageRejectionError(error)).toBe(false);
   });
 
   it("does not treat an incidental image mention as an image rejection", () => {
@@ -1306,7 +1295,7 @@ describe("extractImageRejection", () => {
       message: "Tool choice is required with images",
       statusCode: 400,
     });
-    expect(extractImageRejection(error)).toBeUndefined();
+    expect(isImageRejectionError(error)).toBe(false);
   });
 
   it("ignores unrelated 400 invalid_request_error responses", () => {
@@ -1317,7 +1306,7 @@ describe("extractImageRejection", () => {
       }),
       statusCode: 400,
     });
-    expect(extractImageRejection(error)).toBeUndefined();
+    expect(isImageRejectionError(error)).toBe(false);
     expect(classifyModelCallError(error)).toBe("terminal");
   });
 });

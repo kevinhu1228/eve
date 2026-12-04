@@ -90,57 +90,6 @@ describe("recoverModelCall", () => {
     expect(recovered.maxOutputTokensOverride).toBeNull();
   });
 
-  it("steps down image hydration on dimension rejections and falls back to omitting images", () => {
-    const manyImage3000 = Object.assign(
-      new Error(
-        "messages.4.content.1.image: image dimensions exceed max allowed size for many-image requests: 3000 pixels",
-      ),
-      { statusCode: 400 },
-    );
-    const narrowed = recoverModelCall(manyImage3000, {}, diagnostics)!;
-    expect(narrowed.imageFallback).toEqual({ maxImageSidePx: 3000 });
-
-    const unverified = recoverModelCall(manyImage3000, narrowed, diagnostics)!;
-    expect(unverified.imageFallback).toEqual({ maxImageSidePx: 3000, omitImages: "unverified" });
-
-    const all = recoverModelCall(manyImage3000, unverified, diagnostics)!;
-    expect(all.imageFallback).toEqual({ maxImageSidePx: 3000, omitImages: "all" });
-
-    expect(recoverModelCall(manyImage3000, all, diagnostics)).toBeUndefined();
-  });
-
-  it("tells the model once that images were reduced and keeps that note through other recoveries", () => {
-    const rejection = Object.assign(new Error("Image exceeds the size limit"), { statusCode: 413 });
-    const unverified = recoverModelCall(rejection, {}, diagnostics)!;
-    expect(unverified.extraSystemNote).toContain("rejected an image");
-
-    const all = recoverModelCall(rejection, unverified, diagnostics)!;
-    expect(all.extraSystemNote).toBe(unverified.extraSystemNote);
-
-    const disabled = recoverModelCall(includeRejection(), all, diagnostics)!;
-    expect(disabled.extraSystemNote).toContain("web_search");
-    expect(disabled.extraSystemNote).toContain("rejected an image");
-  });
-
-  it("skips straight to omitting unverified images on an 8000px rejection and all images on count limits", () => {
-    const singleImage8000 = Object.assign(
-      new Error(
-        "messages.0.content.0.image: image dimensions exceed max allowed size: 8000 pixels",
-      ),
-      { statusCode: 400 },
-    );
-    expect(recoverModelCall(singleImage8000, {}, diagnostics)?.imageFallback).toEqual({
-      omitImages: "unverified",
-    });
-
-    const tooMany = Object.assign(new Error("At most 100 image blocks may be provided."), {
-      statusCode: 400,
-    });
-    expect(recoverModelCall(tooMany, {}, diagnostics)?.imageFallback).toEqual({
-      omitImages: "all",
-    });
-  });
-
   it("does not change a request to recover an unrelated failure", () => {
     expect(recoverModelCall(new Error("broken"), {}, diagnostics)).toBeUndefined();
   });

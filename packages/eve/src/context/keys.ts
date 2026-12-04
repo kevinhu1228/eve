@@ -105,9 +105,6 @@ export const DisabledProviderToolsKey = new ContextKey<Readonly<Record<string, r
 export const ModelMaxOutputTokensKey = new ContextKey<Readonly<Record<string, number | null>>>(
   "eve.modelMaxOutputTokens",
 );
-export const ModelMaxImageSideKey = new ContextKey<Readonly<Record<string, number>>>(
-  "eve.modelMaxImageSide",
-);
 export interface OfferedCatalogTools {
   readonly connections: boolean;
   readonly searchableSkills: boolean;

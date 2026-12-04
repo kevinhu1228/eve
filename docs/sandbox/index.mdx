@@ -191,7 +191,7 @@ To let the agent answer voice notes and other audio, add a tool that transcribes
 
 In the last two cases, the file never enters session history.
 
-Calls resend the same attachment bytes, so the prompt cache stays valid. If a provider rejects an image, eve retries the step with images over any reported pixel limit as sandbox paths, then omits images until it succeeds. Compaction replaces older tool-result files with text references; `read_file` reopens those images and PDFs, or a PDF that `bash` wrote.
+Calls resend the same attachment bytes, so the prompt cache stays valid. If a provider rejects an image, such as Anthropic's 3000-pixel limit for requests with more than 20 images, eve replaces the images already in history with text notes and retries the step; later images still inline. Compaction replaces older tool-result files with text references; `read_file` reopens those images and PDFs, or a PDF that `bash` wrote.
 
 ## Custom providers
 

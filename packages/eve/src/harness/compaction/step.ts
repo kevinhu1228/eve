@@ -1,8 +1,9 @@
 import { type LanguageModel, type ModelMessage, streamText, type ToolSet } from "ai";
 
 import { estimateTokens } from "#harness/token-estimate.js";
+import { stripInlineImages } from "#harness/strip-inline-images.js";
 import { createLogger, logError } from "#internal/logging.js";
-import { AuthKey, ModelMaxImageSideKey, ModelMaxOutputTokensKey } from "#context/keys.js";
+import { AuthKey, ModelMaxOutputTokensKey } from "#context/keys.js";
 import { changeHistory } from "#harness/session-machine/history.js";
 import {
   type RequestInstructions,
@@ -23,10 +24,7 @@ import type { JsonObject } from "#shared/json.js";
 import type { PublicAgentStaticModelDefinition } from "#shared/agent-definition.js";
 import { checksSessionEvents } from "#shared/dev-checks.js";
 import { CompactionOverLimitError } from "#shared/compaction-over-limit-error.js";
-import {
-  hydrateSandboxAttachments,
-  type ImageHydrationOptions,
-} from "#harness/attachment-staging.js";
+import { hydrateSandboxAttachments } from "#harness/attachment-staging.js";
 import { type CompactionConfig, type StepResult } from "#harness/types.js";
 import {
   type HarnessModelMessage,
@@ -51,11 +49,11 @@ import type { Usage } from "#protocol/session-events/envelope.js";
 import { nextChangeId, nextRunId } from "#protocol/session-projection.js";
 import {
   isContextOverflowError,
+  isImageRejectionError,
   normalizeModelStreamError,
   rejectsCredential,
 } from "#harness/model-call/errors.js";
 import {
-  nextImageFallback,
   nextMaxOutputTokensOverride,
   resolveMaxOutputTokens,
 } from "#harness/model-call/recovery.js";
@@ -269,7 +267,7 @@ async function decideHistory(
     let called: Awaited<ReturnType<typeof run>>;
     try {
       called = await run({
-        messages: request.messages as HarnessModelMessage[],
+        messages: await hydrateSandboxAttachments(request.messages as HarnessModelMessage[]),
         promptCache: request.promptCache,
         providerOptions: request.providerOptions,
         system,
@@ -578,10 +576,6 @@ async function modelExecutor(
   const retryScope = { sessionId: session.sessionId, turnId: step.position().turnId };
   let maxOutputTokensOverride =
     reference === undefined ? undefined : step.ctx.get(ModelMaxOutputTokensKey)?.[reference.id];
-  const cachedMaxImageSide =
-    reference === undefined ? undefined : step.ctx.get(ModelMaxImageSideKey)?.[reference.id];
-  let imageFallback: ImageHydrationOptions | undefined =
-    cachedMaxImageSide === undefined ? undefined : { maxImageSidePx: cachedMaxImageSide };
   const run = async (prompt: ModelRequest) => {
     const { promptCache, providerOptions, tools, ...rest } = prompt;
     const call = callFor(providerOptions);
@@ -592,8 +586,8 @@ async function modelExecutor(
       providerOptions: reference?.providerOptions,
       session,
     }) as Parameters<typeof streamText>[0]["providerOptions"];
+    let strippedImages = false;
     for (;;) {
-      const hydratedMessages = await hydrateSandboxAttachments(rest.messages, imageFallback);
       const maxOutputTokens = resolveMaxOutputTokens(
         reference?.contextWindowTokens,
         estimateTokens(prompt.system ?? "") + estimateTokens(prompt.messages),
@@ -608,7 +602,7 @@ async function modelExecutor(
               ...rest,
               ...(maxOutputTokens !== undefined && { maxOutputTokens }),
               ...prepareNativeCompactionRequest(profile, {
-                messages: hydratedMessages,
+                messages: strippedImages ? stripInlineImages(rest.messages) : rest.messages,
                 providerOptions: mergeProviderOptions(callProviderOptions, providerOptions) as
                   | Record<string, JsonObject>
                   | undefined,
@@ -623,41 +617,28 @@ async function modelExecutor(
           await renew(error);
           continue;
         }
+        if (!strippedImages && isImageRejectionError(error)) {
+          log.warn(
+            "compaction model rejected image input; retrying without inline images",
+            retryScope,
+          );
+          strippedImages = true;
+          continue;
+        }
         const adjustment = nextMaxOutputTokensOverride(
           error,
           maxOutputTokensOverride,
           maxOutputTokens,
         );
-        if (adjustment !== undefined) {
-          log.warn("compaction model rejected maxOutputTokens; retrying with adjusted cap", {
-            ...retryScope,
-            maxAllowed: adjustment.next,
-          });
-          maxOutputTokensOverride = adjustment.next;
-          if (reference !== undefined) {
-            const previous = step.ctx.get(ModelMaxOutputTokensKey) ?? {};
-            step.ctx.set(ModelMaxOutputTokensKey, { ...previous, [reference.id]: adjustment.next });
-          }
-          continue;
-        }
-        const nextImages = nextImageFallback(error, imageFallback);
-        if (nextImages === undefined) throw error;
-        log.warn("compaction model rejected image input; retrying with reduced inline images", {
+        if (adjustment === undefined) throw error;
+        log.warn("compaction model rejected maxOutputTokens; retrying with adjusted cap", {
           ...retryScope,
-          ...nextImages,
+          maxAllowed: adjustment.next,
         });
-        const previousMaxSide = imageFallback?.maxImageSidePx;
-        imageFallback = nextImages;
-        if (
-          reference !== undefined &&
-          nextImages.maxImageSidePx !== undefined &&
-          nextImages.maxImageSidePx !== previousMaxSide
-        ) {
-          const previous = step.ctx.get(ModelMaxImageSideKey) ?? {};
-          step.ctx.set(ModelMaxImageSideKey, {
-            ...previous,
-            [reference.id]: nextImages.maxImageSidePx,
-          });
+        maxOutputTokensOverride = adjustment.next;
+        if (reference !== undefined) {
+          const previous = step.ctx.get(ModelMaxOutputTokensKey) ?? {};
+          step.ctx.set(ModelMaxOutputTokensKey, { ...previous, [reference.id]: adjustment.next });
         }
       }
     }

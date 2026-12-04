@@ -15,7 +15,6 @@ import {
   AuthKey,
   DisabledProviderToolsKey,
   HistoryStateKey,
-  ModelMaxImageSideKey,
   ModelMaxOutputTokensKey,
 } from "#context/keys.js";
 import type { StepCatalog } from "#execution/catalog/step-catalog.js";
@@ -23,7 +22,6 @@ import { visibleSkillNotice } from "#execution/skills/instructions.js";
 import { workingTaskIds } from "#execution/tasks/model-step.js";
 import {
   hydrateSandboxAttachments,
-  type ImageHydrationOptions,
   moveToolResultFilesToUserMessages,
 } from "#harness/attachment-staging.js";
 import { emitStreamContent } from "#harness/emission.js";
@@ -39,6 +37,7 @@ import {
   ModelStreamStalledError,
   rejectsCredential,
   isContextOverflowError,
+  isImageRejectionError,
 } from "#harness/model-call/errors.js";
 import {
   modelIdentity,
@@ -67,6 +66,7 @@ import {
   readGatewayGenerationId,
   runUsageOf,
 } from "#harness/step-hooks.js";
+import { stripInlineImages } from "#harness/strip-inline-images.js";
 import { estimateTokens } from "#harness/token-estimate.js";
 import { throwIfTurnAborted } from "#harness/turn-cancellation.js";
 import { throwIfSessionStreamDead } from "#harness/session-stream-write-error.js";
@@ -120,10 +120,10 @@ export interface ModelCallOptions {
   readonly disabledProviderTools?: ReadonlySet<string>;
   readonly emptyResponseAttempts?: number;
   readonly extraSystemNote?: string;
-  readonly imageFallback?: ImageHydrationOptions;
   readonly maxOutputTokensOverride?: number | null;
   readonly reasoningOverride?: AgentReasoningDefinition;
   readonly retryReason?: "empty-response";
+  readonly strippedImages?: boolean;
   readonly trailingUserNote?: string;
 }
 
@@ -192,14 +192,10 @@ export class ModelCaller {
   async call(): Promise<HarnessStepResult> {
     const modelId = stepReference(this.step).id;
     const cachedDisabled = this.step.ctx.get(DisabledProviderToolsKey)?.[modelId];
-    const cachedMaxImageSide = this.step.ctx.get(ModelMaxImageSideKey)?.[modelId];
     const cachedMaxOutput = this.step.ctx.get(ModelMaxOutputTokensKey)?.[modelId];
     let options: ModelCallOptions = {
       ...(cachedDisabled !== undefined &&
         cachedDisabled.length > 0 && { disabledProviderTools: new Set(cachedDisabled) }),
-      ...(cachedMaxImageSide !== undefined && {
-        imageFallback: { maxImageSidePx: cachedMaxImageSide },
-      }),
       ...(cachedMaxOutput !== undefined && { maxOutputTokensOverride: cachedMaxOutput }),
     };
     const diagnostics = {
@@ -237,6 +233,13 @@ export class ModelCaller {
           this.overflowPending = true;
           continue;
         }
+        if (!options.strippedImages && isImageRejectionError(error)) {
+          log.warn("provider rejected image input; retrying without inline images", diagnostics);
+          this.stripHistoryImages();
+          await this.prepareRetry(error);
+          options = { ...options, strippedImages: true };
+          continue;
+        }
         const recovery = recoverModelCall(error, options, {
           ...diagnostics,
           attemptedMaxOutputTokens: this.lastMaxOutputTokens,
@@ -263,20 +266,20 @@ export class ModelCaller {
             [modelId]: recovery.maxOutputTokensOverride,
           });
         }
-        if (
-          recovery.imageFallback?.maxImageSidePx !== undefined &&
-          recovery.imageFallback.maxImageSidePx !== options.imageFallback?.maxImageSidePx
-        ) {
-          const previous = this.step.ctx.get(ModelMaxImageSideKey) ?? {};
-          this.step.ctx.set(ModelMaxImageSideKey, {
-            ...previous,
-            [modelId]: recovery.imageFallback.maxImageSidePx,
-          });
-        }
         await this.prepareRetry(error);
         options = recovery;
       }
     }
+  }
+
+  private stripHistoryImages(): void {
+    const { prompt, step } = this;
+    const stripped = stripInlineImages(prompt.messages);
+    const replaced = new Map(prompt.messages.map((message, index) => [message, stripped[index]!]));
+    this.turnMessages = this.turnMessages.map((message) => replaced.get(message) ?? message);
+    step.session = changeHistory(step.session, { rewrite: stripped });
+    compactPrompt(step, prompt, stripped);
+    this.projectedMessages = projectPrompt(prompt);
   }
 
   private async prepareRetry(error: unknown): Promise<void> {
@@ -463,10 +466,8 @@ export class ModelCaller {
         (estimateTokens(this.request.history) - estimateTokens(this.prompt.messages)),
     );
     generation.begin();
-    this.modelMessages = await hydrateSandboxAttachments(
-      this.request.nonSystemMessages,
-      options.imageFallback,
-    );
+    this.modelMessages = await hydrateSandboxAttachments(this.request.nonSystemMessages);
+    if (options.strippedImages) this.modelMessages = stripInlineImages(this.modelMessages);
     if (this.profile.filesOutsideToolResults) {
       this.modelMessages = moveToolResultFilesToUserMessages(this.modelMessages);
     }
