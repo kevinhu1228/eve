@@ -234,7 +234,10 @@ export class ModelCaller {
           continue;
         }
         if (!options.strippedImages && isImageRejectionError(error)) {
-          log.warn("provider rejected image input; retrying without inline images", diagnostics);
+          log.warn("provider rejected image input; retrying without inline images", {
+            sessionId: diagnostics.sessionId,
+            turnId: diagnostics.turnId,
+          });
           this.stripHistoryImages();
           await this.prepareRetry(error);
           options = { ...options, strippedImages: true };
